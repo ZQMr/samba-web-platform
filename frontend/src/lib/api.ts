@@ -75,6 +75,11 @@ export interface FileEntry {
   is_dir: boolean
 }
 
+export interface ShareUsageItem {
+  share_id: string
+  disk_usage?: DiskUsage | null
+}
+
 export interface DirListing {
   share_id: string
   path: string
@@ -123,6 +128,9 @@ export const api = {
   me: () => request<Me>('/api/me'),
 
   shares: () => request<{ shares: ShareView[] }>('/api/shares'),
+
+  // 轻量容量轮询(2026-12-13): 只返回 {share_id, disk_usage}, 前端每 5s 拉一次。
+  sharesUsage: () => request<{ usages: ShareUsageItem[] }>('/api/shares/usage'),
 
   files: (shareId: string, path: string) =>
     request<DirListing>(`/api/shares/${shareId}/files?path=${encodeURIComponent(path)}`),

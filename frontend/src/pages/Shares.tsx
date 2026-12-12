@@ -5,6 +5,31 @@ import { useAuth, roleLabel } from '../lib/auth'
 import CapacityBar from '../components/CapacityBar'
 import ChangePasswordModal from '../components/ChangePasswordModal'
 
+// 容量自动刷新(2026-12-13): 每 5s 拉轻量 /api/shares/usage, 只更新容量条数值。
+// 静默容错: 失败不弹窗不打断操作, 下个周期自动重试; 卸载时 clearInterval。
+export function useSharesUsagePolling(
+  count: number,
+  setShares: (updater: (prev: ShareView[]) => ShareView[]) => void,
+) {
+  useEffect(() => {
+    if (count === 0) return
+    const timer = setInterval(() => {
+      api.sharesUsage()
+        .then((r) => {
+          setShares((prev) =>
+            prev.map((s) => {
+              const u = r.usages.find((x) => x.share_id === s.share_id)
+              // 离线盘 usage=null: 保留旧值, 避免容量条闪没
+              return u && u.disk_usage ? { ...s, disk_usage: u.disk_usage } : s
+            }),
+          )
+        })
+        .catch(() => {}) // 静默: 轮询失败不打扰用户
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [count, setShares])
+}
+
 export default function SharesPage() {
   const [shares, setShares] = useState<ShareView[]>([])
   const [error, setError] = useState('')
@@ -28,6 +53,9 @@ export default function SharesPage() {
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false))
   }, [])
+
+  // 容量条每 5s 自动刷新(2026-12-13): 平台外增删文件后无需手动刷新页面。
+  useSharesUsagePolling(shares.length, setShares)
 
   return (
     <div className="min-h-screen bg-gray-50">

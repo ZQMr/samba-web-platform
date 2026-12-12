@@ -144,6 +144,22 @@ export default function FilesPage() {
     api.csrf().then((r) => setCsrfToken(r.token)).catch(() => {})
   }, [])
 
+  // 容量条每 5s 自动刷新(2026-12-13): 只更新 diskUsage state — 不重拉目录列表、
+  // 不打断视频播放/表单输入; 静默容错(失败无弹窗), 卸载时 clearInterval。
+  useEffect(() => {
+    if (!shareId) return
+    const timer = setInterval(() => {
+      api.sharesUsage()
+        .then((r) => {
+          const u = r.usages.find((x) => x.share_id === shareId)
+          // 离线盘 usage=null: 保留旧值, 避免容量条闪没
+          if (u && u.disk_usage) setDiskUsage(u.disk_usage)
+        })
+        .catch(() => {}) // 静默: 轮询失败不打扰用户
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [shareId])
+
   const sortedEntries = [...entries].sort((a, b) => {
     // 目录优先
     if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1

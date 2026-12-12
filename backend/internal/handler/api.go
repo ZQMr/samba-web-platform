@@ -67,6 +67,9 @@ func (a *API) Register(mux *http.ServeMux) {
 	authed.HandleFunc("GET /api/csrf", a.csrf)
 	authed.HandleFunc("GET /api/audit", a.audit)
 	authed.HandleFunc("GET /api/shares", a.shares)
+	// 轻量容量轮询(2026-12-13): 前端每 5s 拉一次 {share_id, disk_usage},
+	// 走 mounter.Usage 的 singleflight+TTL 缓存, 防 CIFS 探针击穿。
+	authed.HandleFunc("GET /api/shares/usage", a.sharesUsage)
 	authed.HandleFunc("GET /api/shares/{id}/files", a.files)
 	authed.HandleFunc("GET /api/shares/{id}/stream-token", a.streamToken)
 	// 回收站(Soft Delete, 2026-12-12): 列表/恢复/彻底删除。
@@ -386,6 +389,21 @@ func (a *API) shares(w http.ResponseWriter, r *http.Request) {
 		Detail: detail, IP: clientIP(r), Success: true,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"shares": views})
+}
+
+// sharesUsage 轻量容量接口(2026-12-13): GET /api/shares/usage。
+// 只返回用户可见共享的 {share_id, disk_usage}, 供前端 5s 轮询局部刷新容量条。
+// 不写审计日志(轮询频率高, 刷审计没意义); 单盘离线 usage=null 不阻断其他盘;
+// 容量采集走 mounter.Usage(singleflight+TTL+超时), 绝不裸调 statfs。
+func (a *API) sharesUsage(w http.ResponseWriter, r *http.Request) {
+	sess, _ := middleware.SessionUser(r.Context())
+	usages, err := a.Shares.UsageForUser(r.Context(), sess.UserID)
+	if err != nil {
+		a.Logger.Error("list share usage", "err", err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"usages": usages})
 }
 
 // ---------- helpers ----------

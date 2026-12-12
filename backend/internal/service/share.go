@@ -57,6 +57,40 @@ func (s *ShareService) ListForUser(ctx context.Context, userID string) ([]model.
 	return out, nil
 }
 
+// UsageForUser 轻量容量轮询(2026-12-13): 只返回 {share_id, disk_usage},
+// 供前端每 5s 自动刷新容量条 — 不做全量 ShareView 组装、不写审计日志。
+// 权限过滤与 ListForUser 同源(RBAC 角色链), 离线/探测失败的盘 usage=null,
+// 单盘失败不阻断其他盘。容量采集全部走 mounter.Usage(singleflight+TTL 缓存
+// +3s statfs 超时), 绝不裸调 unix.Statfs。
+type ShareUsage struct {
+	ShareID   string         `json:"share_id"`
+	DiskUsage *model.DiskUsage `json:"disk_usage"`
+}
+
+func (s *ShareService) UsageForUser(ctx context.Context, userID string) ([]ShareUsage, error) {
+	accessList, err := s.rbac.ListAccessibleShares(userID)
+	if err != nil {
+		return nil, err
+	}
+	allShares, err := s.shares.ListActive()
+	if err != nil {
+		return nil, err
+	}
+	shareByID := make(map[string]model.Share, len(allShares))
+	for _, sh := range allShares {
+		shareByID[sh.ShareID] = sh
+	}
+	out := make([]ShareUsage, 0, len(accessList))
+	for _, a := range accessList {
+		sh, ok := shareByID[a.ShareID]
+		if !ok {
+			continue // 授权了但共享已下线/删除 → 跳过
+		}
+		out = append(out, ShareUsage{ShareID: sh.ShareID, DiskUsage: s.mounter.Usage(ctx, sh)})
+	}
+	return out, nil
+}
+
 // ProbeDB 供 readyz 使用: 触发一次轻量 DB 读验证连通性。
 func (s *ShareService) ProbeDB(ctx context.Context) ([]model.Share, error) {
 	return s.shares.ListActive()
