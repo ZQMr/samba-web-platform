@@ -1,0 +1,33 @@
+# Samba Web 平台 — 后端配置示例
+# 敏感项(DSN/cookie secret/Samba 凭据)禁止写在本文件, 一律走环境变量:
+#   SAMBAWEB_DB_DSN        业务库 DSN(sqlite 路径或 PG DSN)
+#   SAMBAWEB_COOKIE_SECRET 会话/CSRF 派生密钥(≥32 字节随机串)
+# 本文件只放非敏感项。
+
+server:
+  addr: ":8080"
+  static_dir: "web/dist"        # 前端构建产物目录(生产)
+  session_ttl: 12h
+  readyz_probe_ttl: 5s          # 挂载探测结果缓存 TTL
+  shutdown_timeout: 10s
+  trash_retention: 720h         # 回收站保留 30 天(Soft Delete 2026-12-12), 超期自动清理
+
+db:
+  # dsn 留空 → 用 path; 环境变量 SAMBAWEB_DB_DSN 优先
+  path: "data/sambaweb.db"
+
+auth:
+  provider: local               # local | samba | ldap (可插拔)
+  bcrypt_cost: 10
+  cookie_name: swp_session
+  cookie_secure: false          # 生产经 HTTPS 反代时改 true
+
+mounts:
+  base_dir: /mnt/shares         # 挂载根目录
+  probe_timeout_sec: 3          # statfs 探测超时
+
+audit:
+  db_path: "data/audit.db"      # 独立审计库(与业务库分离)
+  retention_days: 180
+
+log_level: info

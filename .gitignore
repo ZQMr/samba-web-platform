@@ -1,0 +1,27 @@
+# 构建产物 / 依赖
+frontend/node_modules/
+node_modules/
+frontend/dist/
+dist/
+backend/server
+*.exe
+
+# 备份文件(历史 .bak-* 快照, 不入库)
+*.bak
+*.bak-*
+*~
+
+# 运行时数据 / 敏感
+deploy/.env
+.env
+deploy/samba/data/
+data/
+*.db
+*.db-wal
+*.db-shm
+logs/
+credentials*
+!deploy/samba/credentials.example
+
+# OS
+.DS_Store

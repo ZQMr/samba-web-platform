@@ -1,0 +1,28 @@
+# 后端配置(.68 容器部署用)
+# 敏感项一律环境变量注入(compose environment), 本文件只放非敏感项。
+
+server:
+  addr: ":8080"
+  static_dir: "/app/web/dist"
+  session_ttl: 12h
+  readyz_probe_ttl: 5s
+  shutdown_timeout: 10s
+
+db:
+  path: "/app/data/sambaweb.db"
+
+auth:
+  provider: local
+  bcrypt_cost: 10
+  cookie_name: swp_session
+  cookie_secure: false   # 容器内直连 HTTP; 经 HTTPS 反代时改 true
+
+mounts:
+  base_dir: /mnt/shares
+  probe_timeout_sec: 3
+
+audit:
+  db_path: "/app/data/audit.db"
+  retention_days: 180
+
+log_level: info

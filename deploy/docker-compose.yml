@@ -1,0 +1,109 @@
+# Samba Web 平台 — Docker Compose(全容器部署, 阶段1验证版)
+#
+# 架构决策(2026-12-08 定):
+#   samba 容器用 dperson/samba 官方镜像的"环境变量+include"模式:
+#     - 不挂载覆盖 /etc/samba/smb.conf(那会破坏镜像默认 global 段与 entrypoint 逻辑)
+#     - 共享定义放 conf.d/testshares.conf, 用 INCLUDE 环境变量注入 include
+#     - 账号用 USER_1/USER_2 环境变量由 entrypoint 创建(免手工 init)
+#   web 容器: 多阶段构建, privileged+SYS_ADMIN 用于容器内 mount.cifs,
+#     entrypoint 先挂共享再启服务。
+#
+# 启动:
+#   cd deploy && bash ../install.sh   (一键部署: 自动生成 .env/建目录/起服务/探针)
+#   或手动: echo "SAMBAWEB_COOKIE_SECRET=*** rand -hex 32)" > .env
+#   docker compose up -d --build
+# 初始化平台账号:
+#   docker compose exec web /app/initdb -config /app/config.yaml -admin-user admin -admin-pass '<你的初始密码>'
+# (install.sh 会自动完成这一步; 首次登录后必须立即改密码)
+# 访问: http://<host>:8080
+
+services:
+  samba:
+    image: docker.1ms.run/dperson/samba:latest
+    container_name: swp-samba
+    restart: unless-stopped
+    networks:
+      default:
+        ipv4_address: 172.28.0.10
+    ports:
+      - "127.0.0.1:139:139"
+      - "127.0.0.1:445:445"
+    volumes:
+      - ./samba/data/testpub:/srv/samba/testpub
+      - ./samba/data/testpriv:/srv/samba/testpriv
+      - ./samba/conf.d:/etc/samba/conf.d:ro
+    environment:
+      # 账号由 entrypoint 创建: 用户名;密码;UID;组;GID
+      - USER_1=swp_admin;${SWP_SAMBA_ADMIN_PASS:?set SWP_SAMBA_ADMIN_PASS in deploy/.env, see .env.example};1001;;
+      - USER_2=swp_user;${SWP_SAMBA_USER_PASS:?set SWP_SAMBA_USER_PASS in deploy/.env, see .env.example};1002;swp_users;1002
+      # 共享定义注入(等价 -I /etc/samba/conf.d/testshares.conf)
+      - INCLUDE=/etc/samba/conf.d/testshares.conf
+      - WORKGROUP=WORKGROUP
+      # 镜像默认 global 段有 force user=smbuser/force group=smb,
+      # 会把共享内文件属主强制成 smbuser(100)。测试环境覆盖为连接用户本人,
+      # 让 CIFS 客户端 uid=1001 映射与属主一致, 避免写权限错位。
+      - GLOBAL_1=force user = swp_admin
+      - GLOBAL_2=force group = swp_admin
+    # 不传 command: 让 entrypoint 用环境变量配置后直接起 smbd
+    # 共享目录属主须为 smbuser(force user 生效时)或 swp_admin(覆盖后),
+    # 首次 up 后执行: docker exec swp-samba chown swp_admin /srv/samba/testpub /srv/samba/testpriv
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        # 部署机直连 docker.io 超时可改走镜像站; 可联网环境留空即用官方源
+        BASE_IMAGE_PREFIX: docker.1ms.run/library/
+        GOPROXY: https://goproxy.cn,direct
+    container_name: swp-web
+    restart: unless-stopped
+    networks:
+      default:
+        ipv4_address: 172.28.0.11
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./scripts/entrypoint-web.sh:/entrypoint-web.sh:ro
+      # 凭据文件不入 git(.gitignore 排除 credentials*); install.sh 会从 .env.example 生成占位副本
+      - ./samba/credentials:/run/secrets/samba-credentials:ro
+      - ./samba/credentials-35:/run/secrets/samba-real-credentials:ro
+      - ./samba/credentials-41:/run/secrets/samba-nas2-credentials:ro
+      - shares:/mnt/shares
+      - webdata:/app/data
+    environment:
+      # 敏感项: 生产用 docker secret 或 .env(不提交 git); 缺失时 compose 直接报错
+      - SAMBAWEB_DB_DSN=/app/data/sambaweb.db
+      - SAMBAWEB_COOKIE_SECRET=${SAMBAWEB_COOKIE_SECRET:?set SAMBAWEB_COOKIE_SECRET in deploy/.env, see .env.example}
+      - SAMBAWEB_MOUNT_BASE=/mnt/shares
+      # mount-shares.sh 参数
+      - SAMBA_SERVER=samba
+      - SAMBA_CRED_FILE=/run/secrets/samba-credentials
+      # 外部真实共享(可选): 在 .env 里配置 SAMBA_REAL_SERVER/SHARES/CRED_FILE;
+      # 留空则 entrypoint 跳过挂载, 平台只用内置 testpub/testpriv
+      - SAMBA_REAL_SERVER=${SAMBA_REAL_SERVER:-}
+      - SAMBA_REAL_SHARES=${SAMBA_REAL_SHARES:-}
+      - SAMBA_REAL_CRED_FILE=/run/secrets/samba-real-credentials
+      - SAMBA_NAS2_SERVER=${SAMBA_NAS2_SERVER:-}
+      - SAMBA_NAS2_SHARES=${SAMBA_NAS2_SHARES:-}
+      - SAMBA_NAS2_CRED_FILE=/run/secrets/samba-nas2-credentials
+    depends_on:
+      - samba
+    # mount.cifs 需要 CAP_SYS_ADMIN; privileged 一并给(测试环境最省事,
+    # 生产可收敛为 cap_add: [SYS_ADMIN] + security_opt 评估)
+    privileged: true
+    cap_add:
+      - SYS_ADMIN
+    entrypoint: ["/entrypoint-web.sh"]
+
+volumes:
+  shares:
+  webdata:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1

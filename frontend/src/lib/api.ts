@@ -1,0 +1,245 @@
+// API 基础封装: 统一带 cookie(同源), 401 时跳转登录。
+const BASE = ''
+
+export interface DiskUsage {
+  total_bytes: number
+  used_bytes: number
+  free_bytes: number
+}
+
+export interface ShareView {
+  share_id: string
+  name: string
+  mount_point: string
+  read_only: boolean
+  online: boolean
+  can_write: boolean
+  disk_usage?: DiskUsage
+}
+
+export interface Me {
+  user_id: string
+  username: string
+  expires_at: string
+  ip?: string
+  is_admin?: boolean
+  roles?: string[]
+  must_change_password?: boolean
+}
+
+// ---- RBAC 管理接口类型(2026-12-11) ----
+
+export interface RoleShareGrant {
+  role_id?: string
+  share_id: string
+  can_read: boolean
+  can_write: boolean
+  // 目录级 ACL(2026-12-11): "/"=整盘(默认); "/MUSIC"=仅限该子树。
+  allowed_path?: string
+}
+
+export interface RoleView {
+  id: string
+  name: string
+  display_name: string
+  description: string
+  is_builtin: boolean
+  shares: RoleShareGrant[]
+}
+
+export interface UserView {
+  id: string
+  username: string
+  display_name: string
+  auth_source: string
+  status: string
+  must_change_password?: boolean
+  created_at: string
+  roles: string[]
+}
+
+export interface AuditEvent {
+  time: string
+  username: string
+  action: string
+  resource: string
+  detail: string
+  ip: string
+  success: boolean
+}
+
+export interface FileEntry {
+  name: string
+  size: number
+  mod_time: string
+  is_dir: boolean
+}
+
+export interface DirListing {
+  share_id: string
+  path: string
+  entries: FileEntry[]
+  disk_usage?: DiskUsage
+}
+
+// 回收站条目(Soft Delete, 2026-12-12)
+export interface TrashItem {
+  id: string
+  share_id: string
+  original_path: string
+  deleted_at: string
+  size: number
+  is_dir: boolean
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(BASE + path, {
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  })
+  if (res.status === 401) {
+    // 会话失效 → 跳登录(由 App 路由守卫处理, 这里抛错即可)
+    throw new Error('unauthorized')
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    const err = new Error(body.error || `HTTP ${res.status}`) as Error & { status?: number }
+    err.status = res.status
+    throw err
+  }
+  return res.json()
+}
+
+export const api = {
+  login: (username: string, password: string) =>
+    request<{ user: { username: string }; expires_at: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  logout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
+
+  me: () => request<Me>('/api/me'),
+
+  shares: () => request<{ shares: ShareView[] }>('/api/shares'),
+
+  files: (shareId: string, path: string) =>
+    request<DirListing>(`/api/shares/${shareId}/files?path=${encodeURIComponent(path)}`),
+
+  // ---- 写操作(阶段 2b): 都带 CSRF token ----
+  mkdir: (shareId: string, path: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/shares/${shareId}/mkdir`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ path }),
+    }),
+
+  rename: (shareId: string, oldPath: string, newPath: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/shares/${shareId}/rename`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ old_path: oldPath, new_path: newPath }),
+    }),
+
+  deleteFile: (shareId: string, path: string, csrfToken: string, recursive: boolean) =>
+    request<{ status: string }>(
+      `/api/shares/${shareId}/files?path=${encodeURIComponent(path)}&confirm=1${recursive ? '&recursive=1' : ''}`,
+      { method: 'DELETE', headers: { 'X-CSRF-Token': csrfToken } },
+    ),
+
+  // ---- 回收站(Soft Delete, 2026-12-12): 删除=移入共享盘 .trash/, 可恢复 ----
+  trashList: () => request<{ items: TrashItem[] }>('/api/trash'),
+
+  trashRestore: (id: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/trash/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+    }),
+
+  trashPurge: (id: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/trash/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': csrfToken },
+    }),
+
+  csrf: () => request<{ token: string }>('/api/csrf'),
+
+  // ---- 临时签名直链(本地播放器/M3U 用, 2026-12-11 新增) ----
+  // 返回 { token, expires_at, url }: url 是带 token 的完整下载直链,
+  // 交给本地播放器(PotPlayer/VLC)或写进 M3U 播放列表。
+  // token 有效期 2h, 绑定 share_id+path, 过期需重新签发。
+  streamToken: (shareId: string, path: string) =>
+    request<{ token: string; expires_at: string; url: string }>(
+      `/api/shares/${shareId}/stream-token?path=${encodeURIComponent(path)}`,
+    ),
+
+  audit: (limit = 100) => request<{ events: AuditEvent[] }>(`/api/audit?limit=${limit}`),
+
+  // ---- 改密(默认密码强制修改 + 日常改密, 2026-12-11) ----
+  changePassword: (oldPassword: string, newPassword: string, csrfToken: string) =>
+    request<{ status: string }>('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+    }),
+
+  // ---- RBAC 管理接口(admin only, 2026-12-11) ----
+  adminListRoles: () => request<{ roles: RoleView[] }>('/api/admin/roles'),
+
+  adminCreateRole: (name: string, displayName: string, description: string, csrfToken: string) =>
+    request<RoleView>('/api/admin/roles', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ name, display_name: displayName, description }),
+    }),
+
+  adminUpdateRole: (id: string, displayName: string, description: string, csrfToken: string) =>
+    request<RoleView>(`/api/admin/roles/${id}`, {
+      method: 'PUT',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ display_name: displayName, description }),
+    }),
+
+  adminDeleteRole: (id: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/admin/roles/${id}`, {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': csrfToken },
+    }),
+
+  adminSetRoleShares: (id: string, grants: RoleShareGrant[], csrfToken: string) =>
+    request<{ status: string; count: number }>(`/api/admin/roles/${id}/shares`, {
+      method: 'PUT',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ grants }),
+    }),
+
+  adminListUsers: () => request<{ users: UserView[] }>('/api/admin/users'),
+
+  adminCreateUser: (username: string, password: string, displayName: string, roleIds: string[], csrfToken: string) =>
+    request<{ id: string; username: string }>('/api/admin/users', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ username, password, display_name: displayName, role_ids: roleIds }),
+    }),
+
+  adminResetPassword: (id: string, password: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/admin/users/${id}/password`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ password }),
+    }),
+
+  adminAssignRole: (userId: string, roleId: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/admin/users/${userId}/roles`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ role_id: roleId }),
+    }),
+
+  adminUnassignRole: (userId: string, roleId: string, csrfToken: string) =>
+    request<{ status: string }>(`/api/admin/users/${userId}/roles/${roleId}`, {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': csrfToken },
+    }),
+}

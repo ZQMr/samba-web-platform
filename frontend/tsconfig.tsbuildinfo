@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/main.tsx","./src/components/CapacityBar.tsx","./src/lib/api.ts","./src/lib/auth.tsx","./src/lib/upload.ts","./src/pages/Files.tsx","./src/pages/Login.tsx","./src/pages/Shares.tsx"],"version":"5.9.3"}
