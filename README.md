@@ -5,7 +5,7 @@
 ## 功能特性 (Features)
 
 - **RBAC 多用户多角色** — 用户→角色→共享授权三级模型，目录级路径 ACL（`allowed_path`，如只放开 `/MUSIC` 子树），fail-closed 鉴权契约
-- **大文件分片续传** — 32MB 分片、单文件上限 50GB，SHA-256 逐片校验，断点续传，异步合并（202 Accepted + 状态轮询）
+- **大文件分片续传** — 32MB 分片、单文件上限 1TB，SHA-256 逐片校验，断点续传，异步合并（202 Accepted + 状态轮询）
 - **流媒体直链** — HMAC 签名的 2 小时临时 token，生成 M3U 交给 PotPlayer/VLC 本地播放，token 通道与 Cookie 会话通道隔离
 - **回收站（Soft Delete）** — 删除即移入 `.trash/`（同挂载点原子 rename），30 天自动清理，恢复/彻底删除双接口
 - **容量实时显示** — statfs 采集（TTL 缓存 + singleflight 防击穿），上传前剩余空间校验拦截
@@ -293,9 +293,9 @@ mount.cifs 报 "bad option" 即缺此包)。
 - **采集点**: `operator.Mounter.Usage()`(带 TTL 缓存, 与 IsOnline 共享缓存但
   **IsOnline 写缓存必须保留已有 usage, 否则会把容量冲成 nil** — 2026-12-09 实测踩坑);
   `service.statfsUsage()`(fileservice.go, 无缓存直采)。
-- **上传校验**: `UploadService.Init` 在 MaxUploadSize(50GB)检查之后、路径校验之前
+- **上传校验**: `UploadService.Init` 在 MaxUploadSize(1TB)检查之后、路径校验之前
   做剩余空间校验, 不足返回 400 `insufficient free space on share`。
-  单文件上限 50GB、分片 32MB（后端 `uploadservice.go` ChunkSize/MaxUploadSize/MaxChunkBody
+  单文件上限 1TB、分片 32MB（后端 `uploadservice.go` ChunkSize/MaxUploadSize/MaxChunkBody
   与前端 `upload.ts` CHUNK_SIZE、Nginx client_max_body_size 四处必须同步, 见铁律 4）。
   峰值磁盘占用 ≈ 2x 文件大小（源片 + 合并临时文件），部署前按第 6 节预留。
 - **前端**: `components/CapacityBar.tsx` 进度条(绿<70%/黄<90%/红>=90%),

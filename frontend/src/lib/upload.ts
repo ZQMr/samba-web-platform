@@ -181,7 +181,8 @@ export class ChunkUploader {
     await Promise.all(workers)
 
     // 4. complete(2026-12-09 review 修复: 合并异步化 — 后端返回 202(merging),
-    //    这里轮询 status 等终态 completed/merge_failed, 最长 10 分钟(50GB 大文件)。
+    //    这里轮询 status 等终态 completed/merge_failed, 最长 10 分钟(大文件合并期;
+    //    上限已提到 1TB, 超大文件合并可能超此窗口 — 轮询超时后可手动刷新状态)。
     //    旧版同步等合并完成会挂死 HTTP 请求(WriteTimeout 300s 必炸)。
     await apiJSON(`/api/uploads/${this.task.uploadId}/complete`, {
       method: 'POST',

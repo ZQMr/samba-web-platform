@@ -51,8 +51,11 @@ const (
 	// 32MB/片: 大疆 14-28GB 视频 → 438~875 片(8MB 时要 1750~3500 片, 元数据/请求数爆炸)。
 	// 前端 upload.ts CHUNK_SIZE 必须同步; Nginx client_max_body_size 同步 40m。
 	ChunkSize     = 32 * 1024 * 1024 // 32MB
-	// 50GB: 覆盖大疆最大单文件(实测 28.2GB); 分片暂存盘 354G 可用, 单上传峰值 2x 文件Size。
-	MaxUploadSize = 50 * 1024 * 1024 * 1024 // 50GB
+	// 1TB: 老大拍板去掉实际限制按 1TB 封顶(原 50GB 只够大疆单文件)。
+	// ⚠️ 分片暂存在容器本地盘 /app/data/uploads(宿主机 / 分区), 单个 1TB 上传会打爆
+	// 宿主机磁盘 — 真正的护栏是 Init 的共享剩余空间校验 + 前端 free_bytes 拦截,
+	// 改这个值前先看宿主机 df。
+	MaxUploadSize = 1024 * 1024 * 1024 * 1024 // 1TB
 	// 36MB: 32MB 片 + http 头余量(Nginx client_max_body_size 同步 40m)。
 	MaxChunkBody = 36 * 1024 * 1024 // 36MB
 	TTLDuration  = 24 * time.Hour   // 未完成上传保留期
