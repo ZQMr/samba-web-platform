@@ -22,7 +22,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -89,12 +88,10 @@ type UploadService struct {
 	// mounter 容量探测(带超时+TTL缓存+singleflight)。2026-12-09 review 修复:
 	// Init 的容量校验此前裸调 statfs, CIFS 僵死时 init 卡死。走 Mounter.Usage。
 	mounter *operator.Mounter
-	// mergeMu 防并发 Complete(2026-12-09 review 修复): per-uploadID 互斥,
-	// 两个请求同时 complete 同一上传时第二个直接拿到"merging"状态而不是
-	// 各自拼一遍文件(浪费一倍 IO + rename 竞态)。
-	mergeMu   map[string]*sync.Mutex
-	mergeMuG  sync.Mutex
-	mergeDone chan struct{} // 后台合并 goroutine 收尾信号(测试/优雅退出用)
+	// mergeDone 后台合并 goroutine 收尾信号(测试/优雅退出用)。
+	// 并发 Complete 的防护不在这里 — 由 DB 条件更新占坑完成
+	// (UPDATE ... SET state='merging' WHERE state='uploading', 见 Complete)。
+	mergeDone chan struct{}
 }
 
 // NewUploadService 创建上传服务。uploadsDir 必须已存在或可创建。
@@ -108,21 +105,8 @@ func NewUploadService(db *sql.DB, shareRepo ShareGetter, accessRepo AccessChecke
 		uploadsDir: uploadsDir,
 		now:        time.Now,
 		mounter:    mounter,
-		mergeMu:    map[string]*sync.Mutex{},
 		mergeDone:  make(chan struct{}, 64),
 	}
-}
-
-// mergeLock 取 per-uploadID 合并锁(防并发 Complete)。
-func (s *UploadService) mergeLock(uploadID string) *sync.Mutex {
-	s.mergeMuG.Lock()
-	defer s.mergeMuG.Unlock()
-	m, ok := s.mergeMu[uploadID]
-	if !ok {
-		m = &sync.Mutex{}
-		s.mergeMu[uploadID] = m
-	}
-	return m
 }
 
 // Init 创建上传会话(幂等)。

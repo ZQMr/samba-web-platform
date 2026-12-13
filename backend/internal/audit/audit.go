@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/lang/samba-web-platform/backend/internal/util"
 )
 
 // Logger 写审计事件到独立审计库。
@@ -78,7 +80,7 @@ func (l *Logger) StartWorker(ctx context.Context) {
 func (l *Logger) write(e Event) {
 	_, err := l.db.Exec(`INSERT INTO audit_logs(time,user_id,username,action,resource,detail,ip,success)
 		VALUES(?,?,?,?,?,?,?,?)`,
-		e.Time.Format(time.RFC3339Nano), e.UserID, e.Username, e.Action, e.Resource, e.Detail, e.IP, b2i(e.Success))
+		e.Time.Format(time.RFC3339Nano), e.UserID, e.Username, e.Action, e.Resource, e.Detail, e.IP, util.B2I(e.Success))
 	if err != nil {
 		l.logger.Error("write audit log failed", "action", e.Action, "err", err)
 	}
@@ -161,11 +163,4 @@ func isHex(s string) bool {
 
 func isHexChar(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-func b2i(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }

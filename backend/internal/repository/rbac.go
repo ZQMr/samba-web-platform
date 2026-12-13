@@ -9,6 +9,7 @@ import (
 	"errors"
 
 	"github.com/lang/samba-web-platform/backend/internal/model"
+	"github.com/lang/samba-web-platform/backend/internal/util"
 )
 
 // ---------- 事务支持(2026-12-11 review P1/P2) ----------
@@ -30,8 +31,8 @@ func NewRoleRepo(db *sql.DB) *RoleRepo { return &RoleRepo{db: db} }
 func (r *RoleRepo) Create(role *model.Role) error {
 	_, err := r.db.Exec(`INSERT INTO roles(id,name,display_name,description,is_builtin,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?)`,
-		role.ID, role.Name, role.DisplayName, role.Description, b2i(role.IsBuiltin),
-		fmtTime(role.CreatedAt), fmtTime(role.UpdatedAt))
+		role.ID, role.Name, role.DisplayName, role.Description, util.B2I(role.IsBuiltin),
+		util.FmtTime(role.CreatedAt), util.FmtTime(role.UpdatedAt))
 	return err
 }
 
@@ -97,7 +98,7 @@ func scanRole(s rowScannerRole) (*model.Role, error) {
 		return nil, err
 	}
 	rl.IsBuiltin = i2b(builtin)
-	rl.CreatedAt, rl.UpdatedAt = parseTime(created), parseTime(updated)
+	rl.CreatedAt, rl.UpdatedAt = util.ParseTime(created), util.ParseTime(updated)
 	return &rl, nil
 }
 
@@ -112,7 +113,7 @@ func scanRowsRole(rows interface {
 		return rl, err
 	}
 	rl.IsBuiltin = i2b(builtin)
-	rl.CreatedAt, rl.UpdatedAt = parseTime(created), parseTime(updated)
+	rl.CreatedAt, rl.UpdatedAt = util.ParseTime(created), util.ParseTime(updated)
 	return rl, nil
 }
 
@@ -132,7 +133,7 @@ func (r *RoleAccessRepo) Grant(roleID, shareID string, canRead, canWrite bool, a
 		ON CONFLICT(role_id,share_id) DO UPDATE SET
 			can_read=excluded.can_read, can_write=excluded.can_write,
 			allowed_path=excluded.allowed_path, updated_at=excluded.updated_at`,
-		roleID, shareID, b2i(canRead), b2i(canWrite), allowedPath, updatedAt)
+		roleID, shareID, util.B2I(canRead), util.B2I(canWrite), allowedPath, updatedAt)
 	return err
 }
 
@@ -143,7 +144,7 @@ func (r *RoleAccessRepo) GrantTx(tx *sql.Tx, roleID, shareID string, canRead, ca
 		ON CONFLICT(role_id,share_id) DO UPDATE SET
 			can_read=excluded.can_read, can_write=excluded.can_write,
 			allowed_path=excluded.allowed_path, updated_at=excluded.updated_at`,
-		roleID, shareID, b2i(canRead), b2i(canWrite), allowedPath, updatedAt)
+		roleID, shareID, util.B2I(canRead), util.B2I(canWrite), allowedPath, updatedAt)
 	return err
 }
 
@@ -187,7 +188,7 @@ func listRoleAccess(query func(string, ...any) (*sql.Rows, error), roleID string
 			return nil, err
 		}
 		a.CanRead, a.CanWrite = i2b(cr), i2b(cw)
-		a.UpdatedAt = parseTime(upd)
+		a.UpdatedAt = util.ParseTime(upd)
 		out = append(out, a)
 	}
 	return out, rows.Err()

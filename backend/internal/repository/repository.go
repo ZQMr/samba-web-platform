@@ -7,18 +7,10 @@ import (
 	"time"
 
 	"github.com/lang/samba-web-platform/backend/internal/model"
+	"github.com/lang/samba-web-platform/backend/internal/util"
 )
 
 var ErrNotFound = errors.New("not found")
-
-func fmtTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
-func parseTime(s string) time.Time {
-	t, err := time.Parse(time.RFC3339Nano, s)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
-}
 
 // ---------- User ----------
 
@@ -30,7 +22,7 @@ func (r *UserRepo) Create(u *model.User) error {
 	_, err := r.db.Exec(`INSERT INTO users(id,username,display_name,password_hash,auth_source,status,must_change_password,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?)`,
 		u.ID, u.Username, u.DisplayName, u.PasswordHash, u.AuthSource, u.Status,
-		b2i(u.MustChangePassword), fmtTime(u.CreatedAt), fmtTime(u.UpdatedAt))
+		util.B2I(u.MustChangePassword), util.FmtTime(u.CreatedAt), util.FmtTime(u.UpdatedAt))
 	return err
 }
 
@@ -64,7 +56,7 @@ func (r *UserRepo) List() ([]model.User, error) {
 			return nil, err
 		}
 		u.MustChangePassword = i2b(mcp)
-		u.CreatedAt, u.UpdatedAt = parseTime(created), parseTime(updated)
+		u.CreatedAt, u.UpdatedAt = util.ParseTime(created), util.ParseTime(updated)
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -75,7 +67,7 @@ func (r *UserRepo) List() ([]model.User, error) {
 // initdb 初始账号经 Create 落 true。
 func (r *UserRepo) UpdatePassword(id, passwordHash string, updatedAt time.Time, mustChangePassword bool) error {
 	res, err := r.db.Exec(`UPDATE users SET password_hash=?, must_change_password=?, updated_at=? WHERE id=?`,
-		passwordHash, b2i(mustChangePassword), fmtTime(updatedAt), id)
+		passwordHash, util.B2I(mustChangePassword), util.FmtTime(updatedAt), id)
 	if err != nil {
 		return err
 	}
@@ -100,7 +92,7 @@ func scanUser(s rowScanner) (*model.User, error) {
 		return nil, err
 	}
 	u.MustChangePassword = i2b(mcp)
-	u.CreatedAt, u.UpdatedAt = parseTime(created), parseTime(updated)
+	u.CreatedAt, u.UpdatedAt = util.ParseTime(created), util.ParseTime(updated)
 	return &u, nil
 }
 
@@ -113,7 +105,7 @@ func NewSessionRepo(db *sql.DB) *SessionRepo { return &SessionRepo{db: db} }
 func (r *SessionRepo) Create(s *model.Session) error {
 	_, err := r.db.Exec(`INSERT INTO sessions(id,user_id,ip,user_agent,created_at,expires_at)
 		VALUES(?,?,?,?,?,?)`,
-		s.ID, s.UserID, s.IP, s.UserAgent, fmtTime(s.CreatedAt), fmtTime(s.ExpiresAt))
+		s.ID, s.UserID, s.IP, s.UserAgent, util.FmtTime(s.CreatedAt), util.FmtTime(s.ExpiresAt))
 	return err
 }
 
@@ -133,7 +125,7 @@ func (r *SessionRepo) Get(id string) (*model.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.CreatedAt, s.ExpiresAt = parseTime(created), parseTime(expires)
+	s.CreatedAt, s.ExpiresAt = util.ParseTime(created), util.ParseTime(expires)
 	return &s, nil
 }
 
@@ -149,7 +141,7 @@ func (r *SessionRepo) DeleteByUser(userID string) error {
 
 // PurgeExpired 清理过期会话(启动时+定期)。
 func (r *SessionRepo) PurgeExpired(now time.Time) (int64, error) {
-	res, err := r.db.Exec(`DELETE FROM sessions WHERE expires_at < ?`, fmtTime(now))
+	res, err := r.db.Exec(`DELETE FROM sessions WHERE expires_at < ?`, util.FmtTime(now))
 	if err != nil {
 		return 0, err
 	}
@@ -169,8 +161,8 @@ func (r *ShareRepo) Upsert(s *model.Share) error {
 			name=excluded.name, samba_share=excluded.samba_share, mount_point=excluded.mount_point,
 			read_only=excluded.read_only, description=excluded.description,
 			status=excluded.status, updated_at=excluded.updated_at`,
-		s.ShareID, s.Name, s.SambaShare, s.MountPoint, b2i(s.ReadOnly), s.Description, s.Status,
-		fmtTime(s.CreatedAt), fmtTime(s.UpdatedAt))
+		s.ShareID, s.Name, s.SambaShare, s.MountPoint, util.B2I(s.ReadOnly), s.Description, s.Status,
+		util.FmtTime(s.CreatedAt), util.FmtTime(s.UpdatedAt))
 	return err
 }
 
@@ -190,7 +182,7 @@ func (r *ShareRepo) ListActive() ([]model.Share, error) {
 			return nil, err
 		}
 		s.ReadOnly = i2b(ro)
-		s.CreatedAt, s.UpdatedAt = parseTime(created), parseTime(updated)
+		s.CreatedAt, s.UpdatedAt = util.ParseTime(created), util.ParseTime(updated)
 		out = append(out, s)
 	}
 	return out, rows.Err()
@@ -214,7 +206,7 @@ func (r *ShareRepo) GetByID(shareID string) (*model.Share, error) {
 		return nil, err
 	}
 	s.ReadOnly = i2b(ro)
-	s.CreatedAt, s.UpdatedAt = parseTime(created), parseTime(updated)
+	s.CreatedAt, s.UpdatedAt = util.ParseTime(created), util.ParseTime(updated)
 	return &s, nil
 }
 
@@ -240,7 +232,7 @@ func (r *AccessRepo) ListByUser(userID string) ([]model.ShareAccess, error) {
 			return nil, err
 		}
 		a.CanRead, a.CanWrite = i2b(cr), i2b(cw)
-		a.SyncedAt = parseTime(synced)
+		a.SyncedAt = util.ParseTime(synced)
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -251,14 +243,8 @@ func (r *AccessRepo) Grant(a *model.ShareAccess) error {
 		VALUES(?,?,?,?,?)
 		ON CONFLICT(user_id,share_id) DO UPDATE SET
 			can_read=excluded.can_read, can_write=excluded.can_write, synced_at=excluded.synced_at`,
-		a.UserID, a.ShareID, b2i(a.CanRead), b2i(a.CanWrite), fmtTime(a.SyncedAt))
+		a.UserID, a.ShareID, util.B2I(a.CanRead), util.B2I(a.CanWrite), util.FmtTime(a.SyncedAt))
 	return err
 }
 
-func b2i(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
 func i2b(i int) bool { return i != 0 }

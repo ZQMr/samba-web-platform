@@ -26,25 +26,8 @@ import (
 
 	"github.com/lang/samba-web-platform/backend/internal/fsafe"
 	"github.com/lang/samba-web-platform/backend/internal/model"
+	"github.com/lang/samba-web-platform/backend/internal/util"
 )
-
-// b2i 布尔 → INTEGER(与 repository.b2i 同语义; service 包内独立一份避免跨包导出)。
-func b2i(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-// fmtTime/parseTime 时间序列化(与 repository 层同格式: RFC3339Nano UTC)。
-func fmtTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
-func parseTime(s string) time.Time {
-	t, err := time.Parse(time.RFC3339Nano, s)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
-}
 
 // TrashDirName 每个共享挂载点根下的隐藏回收站目录名(ListDir 同步过滤)。
 const TrashDirName = ".trash"
@@ -167,7 +150,7 @@ func (s *TrashService) TrashSoftDelete(userID, shareID, userPath string, mountPo
 	cleanPath := strings.TrimPrefix(filepath.Clean(userPath), "/")
 	if _, err := s.db.Exec(`INSERT INTO trash_items(id,share_id,original_path,trash_rel,deleted_by_user_id,deleted_at,size,is_dir)
 		VALUES(?,?,?,?,?,?,?,?)`,
-		id, shareID, cleanPath, trashRel, userID, fmtTime(now), size, b2i(isDir)); err != nil {
+		id, shareID, cleanPath, trashRel, userID, util.FmtTime(now), size, util.B2I(isDir)); err != nil {
 		// DB 落记录失败: 尽力回滚(把文件移回去), 移不回也保留 .trash 实体防数据丢失
 		if rerr := os.Rename(dst, src); rerr != nil {
 			return "", fmt.Errorf("insert trash record: %w (rollback rename also failed: %v)", err, rerr)
@@ -199,7 +182,7 @@ func (s *TrashService) ListTrash(userID string) ([]TrashItem, error) {
 			return nil, err
 		}
 		it.IsDir = isDir == 1
-		it.DeletedAt = parseTime(deletedAt)
+		it.DeletedAt = util.ParseTime(deletedAt)
 		out = append(out, it)
 	}
 	return out, rows.Err()
@@ -331,7 +314,7 @@ func (s *TrashService) Purge(userID, itemID string) error {
 // (启动时 + 每日定时跑, 防爆盘)。返回清理条数。
 func (s *TrashService) PurgeExpired() (int, error) {
 	cutoff := time.Now().UTC().Add(-s.retention)
-	rows, err := s.db.Query(`SELECT id,share_id,trash_rel,is_dir FROM trash_items WHERE deleted_at < ?`, fmtTime(cutoff))
+	rows, err := s.db.Query(`SELECT id,share_id,trash_rel,is_dir FROM trash_items WHERE deleted_at < ?`, util.FmtTime(cutoff))
 	if err != nil {
 		return 0, err
 	}
@@ -396,6 +379,6 @@ func scanTrashItem(row *sql.Row) (*model.TrashItem, error) {
 		return nil, err
 	}
 	it.IsDir = isDir == 1
-	it.DeletedAt = parseTime(deletedAt)
+	it.DeletedAt = util.ParseTime(deletedAt)
 	return &it, nil
 }
