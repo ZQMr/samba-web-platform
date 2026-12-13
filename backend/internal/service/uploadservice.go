@@ -92,6 +92,32 @@ type UploadService struct {
 	// 并发 Complete 的防护不在这里 — 由 DB 条件更新占坑完成
 	// (UPDATE ... SET state='merging' WHERE state='uploading', 见 Complete)。
 	mergeDone chan struct{}
+	// auditor 合并终态审计(2026-12-13): doMerge 成功/失败各写一条 audit 事件。
+	// 背景: slog 随容器重启蒸发, 56GB 文件悬案查不到合并终态 — audit.db 才是
+	// 可考古的证据链。nil 时跳过(单测环境); main.go 注入 *audit.Logger。
+	auditor MergeAuditor
+}
+
+// MergeAuditor 合并终态审计接口(service 层最小面, *audit.Logger 满足)。
+// 实现必须非阻塞(audit.Logger.Log 是缓冲通道+后台worker, 满则丢不反压)。
+type MergeAuditor interface {
+	LogMergeEvent(userID, action, resource, detail string, ok bool)
+}
+
+// SetMergeAuditor 注入合并审计(main.go 装配; 不调用则不写审计, 单测友好)。
+func (s *UploadService) SetMergeAuditor(a MergeAuditor) { s.auditor = a }
+
+// mergeAudit 写合并终态审计(nil 安全 + recover 兜底: 审计绝不能拖垮合并)。
+func (s *UploadService) mergeAudit(userID, action, resource, detail string, ok bool) {
+	if s.auditor == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("merge audit panic swallowed", "action", action, "panic", r)
+		}
+	}()
+	s.auditor.LogMergeEvent(userID, action, resource, detail, ok)
 }
 
 // NewUploadService 创建上传服务。uploadsDir 必须已存在或可创建。
@@ -359,6 +385,7 @@ func (s *UploadService) Complete(userID, uploadID string) (*UploadInfo, error) {
 // 2026-12-11 review P0: 进入实际 IO 前最后一道写权限复查(纵深防御 —
 // Complete 入口已查过一次, 此处防"占坑后、合并前"窗口内权限被撤)。
 func (s *UploadService) doMerge(uploadID string) {
+	var u *UploadInfo // fail() 审计要用(u 未加载时 nil → resource 兜底 uploadID)
 	fail := func(err error) {
 		slog.Error("upload merge failed", "upload", uploadID, "err", err)
 		nowStr := s.now().UTC().Format(time.RFC3339Nano)
@@ -366,9 +393,17 @@ func (s *UploadService) doMerge(uploadID string) {
 			nowStr, uploadID); uerr != nil {
 			slog.Error("mark merge_failed", "upload", uploadID, "err", uerr)
 		}
+		// 2026-12-13: 失败终态进 audit(悬案教训 — slog 随容器重启蒸发)。
+		// fail 可能在 loadUpload 成功前被调(u==nil) → resource 用 uploadID 兜底。
+		res, uid := uploadID, ""
+		if u != nil {
+			res, uid = u.TargetPath, u.UserID
+		}
+		s.mergeAudit(uid, "upload_merge_failed", res, "err="+err.Error(), false)
 	}
 
-	u, err := s.loadUpload(uploadID)
+	var err error
+	u, err = s.loadUpload(uploadID)
 	if err != nil {
 		fail(err)
 		return
@@ -458,6 +493,9 @@ func (s *UploadService) doMerge(uploadID string) {
 	// 整文件 hash 存 detail 列复用? 不 — 存 upload_chunks 之外单独字段会破坏 schema,
 	// MVP 记审计日志即可(DESISIONS H/Q4: 完整性审计用, 不用于秒传)。
 	slog.Info("upload merged", "upload", uploadID, "path", u.TargetPath, "sha256", wholeSum, "size", u.TotalSize)
+	// 2026-12-13: 成功终态进 audit(老大要求 — size+sha256 全量留痕可考古对账)。
+	s.mergeAudit(u.UserID, "upload_merge_success", u.TargetPath,
+		fmt.Sprintf("size=%d, sha256=%s", u.TotalSize, wholeSum), true)
 }
 
 // WaitMerge 等待所有后台合并 goroutine 收尾(测试/优雅退出用)。

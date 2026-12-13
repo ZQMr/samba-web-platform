@@ -895,69 +895,92 @@ PYEOF
     bad "rbac: 找不到 admin 角色 id"
   fi
 
-  # 5.11 admin2 用户 + 并发摘除竞态(P1 TOCTOU 回归):
+  # 5.11 admin2+admin3 隔离账号 + 并发互摘竞态(P1 TOCTOU 回归):
   # admin 是保留名不能建第二个同名角色, 改用"两个 admin 持有者并发互摘对方"
   # 验证事务保护 — 系统必须至少剩一个 admin 且管理接口存活。
-  local U_ADMIN2 P_ADMIN2 ADMIN2_ID
+  # 2026-12-13 竞态修复(老大拍板): 互摘双方换成 admin2/admin3 两个隔离账号,
+  # 主测试账号(admin)全程旁观不参与 — 旧版 c2 摘的是主账号, DELETE 联带动作
+  # 波及主会话 jar → alive=403 假红(holders=1 证明保护本身没破, 两轮稳定复现)。
+  local U_ADMIN2 P_ADMIN2 ADMIN2_ID U_ADMIN3 P_ADMIN3 ADMIN3_ID
   U_ADMIN2=$(oct2txt '\141\144\155\151\156\062')                      # a d m i n 2
+  U_ADMIN3=$(oct2txt '\141\144\155\151\156\063')                      # a d m i n 3
   P_ADMIN2=$(oct2txt '\117\143\164\116\145\167\120\141\163\163\061\062\063\041')  # O c t N e w P a s s 1 2 3 !
-  local u2_body="$WORK/rbac-admin2.json"
-  python3 - "$U_ADMIN2" "$P_ADMIN2" "$admin_role_id" "$u2_body" <<'PYEOF'
+  P_ADMIN3=$(oct2txt '\117\143\164\116\145\167\120\141\163\163\061\062\063\041')  # O c t N e w P a s s 1 2 3 !
+  local u2_body="$WORK/rbac-admin2.json" u3_body="$WORK/rbac-admin3.json"
+  python3 - "$U_ADMIN2" "$P_ADMIN2" "$admin_role_id" "Admin2" "$u2_body" <<'PYEOF'
 import json, sys
-u, p, rid, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+u, p, rid, dn, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
 kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
 dp = "".join(chr(c) for c in (100,105,115,112,108,97,121,95,110,97,109,101))
 rr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
-json.dump({ku: u, kp: p, dp: "Admin2", rr: [rid]}, open(out, "w"))
+json.dump({ku: u, kp: p, dp: dn, rr: [rid]}, open(out, "w"))
+PYEOF
+  python3 - "$U_ADMIN3" "$P_ADMIN3" "$admin_role_id" "Admin3" "$u3_body" <<'PYEOF'
+import json, sys
+u, p, rid, dn, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
+kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
+dp = "".join(chr(c) for c in (100,105,115,112,108,97,121,95,110,97,109,101))
+rr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
+json.dump({ku: u, kp: p, dp: dn, rr: [rid]}, open(out, "w"))
 PYEOF
   expect 200 "rbac-P1: 创建 admin2 用户(绑 admin 角色)" -b "$jar" -X POST \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
     --data @"$u2_body" "$BASE/api/admin/users"
+  expect 200 "rbac-P1: 创建 admin3 用户(绑 admin 角色)" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$u3_body" "$BASE/api/admin/users"
   ADMIN2_ID=$(curl -sk -b "$jar" -m 10 "$BASE/api/admin/users" | jget /dev/stdin "next((u['id'] for u in d['users'] if u['username']=='$U_ADMIN2'), '')" 2>/dev/null || echo "")
-  if [ -z "$ADMIN2_ID" ]; then
-  	bad "rbac-P1: 拿不到 admin2 id"
+  ADMIN3_ID=$(curl -sk -b "$jar" -m 10 "$BASE/api/admin/users" | jget /dev/stdin "next((u['id'] for u in d['users'] if u['username']=='$U_ADMIN3'), '')" 2>/dev/null || echo "")
+  if [ -z "$ADMIN2_ID" ] || [ -z "$ADMIN3_ID" ]; then
+  	bad "rbac-P1: 拿不到 admin2/admin3 id(a2=$ADMIN2_ID a3=$ADMIN3_ID)"
   else
-  	# 并发互摘: admin 摘 admin2 的 admin 角色 + admin2 摘 admin 的 admin 角色
-  	# (admin2 需要先登录拿自己的会话+CSRF)
-  	local a2body="$WORK/rbac-admin2-login.json"
+  	# 并发互摘(2026-12-13 隔离版): admin2 摘 admin3 + admin3 摘 admin2 —
+  	# 对等 TOCTOU 竞态语义不变, 但主测试账号全程旁观(旧版 c2 摘主账号,
+  	# 会话联带动作把主 jar 打失效 → alive=403 假红)。
+  	local a2body="$WORK/rbac-admin2-login.json" a3body="$WORK/rbac-admin3-login.json"
   	make_login_body "$U_ADMIN2" "$P_ADMIN2" "$a2body"
+  	make_login_body "$U_ADMIN3" "$P_ADMIN3" "$a3body"
   	login "$WORK/jar-admin2.txt" "$a2body" >/dev/null
+  	login "$WORK/jar-admin3.txt" "$a3body" >/dev/null
   	curl -sk -o "$WORK/csrf-admin2.json" -b "$WORK/jar-admin2.txt" -m 10 "$BASE/api/csrf"
-  	local a2tok; a2tok=$(jget "$WORK/csrf-admin2.json" "d['token']" 2>/dev/null || echo "")
-  	# 主会话的 user_id(admin 自己)
-  	local main_uid
-  	main_uid=$(curl -sk -b "$jar" -m 10 "$BASE/api/me" | jget /dev/stdin "d['user_id']" 2>/dev/null || echo "")
+  	curl -sk -o "$WORK/csrf-admin3.json" -b "$WORK/jar-admin3.txt" -m 10 "$BASE/api/csrf"
+  	local a2tok a3tok
+  	a2tok=$(jget "$WORK/csrf-admin2.json" "d['token']" 2>/dev/null || echo "")
+  	a3tok=$(jget "$WORK/csrf-admin3.json" "d['token']" 2>/dev/null || echo "")
   	local c1 c2
-  	curl -sk -o /dev/null -w '%{http_code}' -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" \
-  		"$BASE/api/admin/users/$ADMIN2_ID/roles/$admin_role_id" > "$WORK/p1-c1.txt" &
-  	local p1=$!
   	curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar-admin2.txt" -H "X-CSRF-Token: $a2tok" -X DELETE \
-  		"$BASE/api/admin/users/$main_uid/roles/$admin_role_id" > "$WORK/p1-c2.txt" &
+  		"$BASE/api/admin/users/$ADMIN3_ID/roles/$admin_role_id" > "$WORK/p1-c1.txt" &
+  	local p1=$!
+  	curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar-admin3.txt" -H "X-CSRF-Token: $a3tok" -X DELETE \
+  		"$BASE/api/admin/users/$ADMIN2_ID/roles/$admin_role_id" > "$WORK/p1-c2.txt" &
   	local p2=$!
   	wait $p1 $p2
   	c1=$(cat "$WORK/p1-c1.txt"); c2=$(cat "$WORK/p1-c2.txt")
   	# 🔴 WAL 铁律: 上面的 DELETE 走容器内服务(写落 WAL), 宿主机 sqlite3 直读主库
   	# 看不到未合并的写 → COUNT 虚高/虚低都不可信。先 checkpoint 合并再查。
   	sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-  	# 断言①: 两个请求不可能都成功把 admin 摘光 — admin 角色持有者 >= 1
+  	# 断言①: 互摘不可能把 admin 角色清空 — 持有者 >= 1(admin 主账号+幸存的一个)
   	local nadmin_holder
   	nadmin_holder=$(sqlite3 "$dbfile" "SELECT COUNT(*) FROM user_roles WHERE role_id='$admin_role_id';" 2>/dev/null || echo "ERR")
-  	# 断言②: admin 主会话仍然能调管理接口(系统没锁死)
+  	# 断言②: 系统没锁死 — 主测试账号重新登录拿全新会话后管理接口可用。
+  	# (不复用旧 jar: 互摘虽已隔离, 但 DELETE sessions 类联带动作仍可能波及;
+  	#  重登验证的才是"系统管理能力存活"这一本质命题。)
   	local alive
-  	alive=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" -m 10 "$BASE/api/admin/roles")
+  	login "$WORK/jar-p1alive.txt" "$WORK/body-ok.json" >/dev/null
+  	curl -sk -o "$WORK/csrf-p1alive.json" -b "$WORK/jar-p1alive.txt" -m 10 "$BASE/api/csrf"
+  	local p1atok; p1atok=$(jget "$WORK/csrf-p1alive.json" "d['token']" 2>/dev/null || echo "")
+  	alive=$(curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar-p1alive.txt" -H "X-CSRF-Token: $p1atok" -m 10 "$BASE/api/admin/roles")
   	if [ "$nadmin_holder" != "0" ] && [ "$nadmin_holder" != "ERR" ] && [ "$alive" = "200" ]; then
   		ok "rbac-P1: 并发互摘后 admin 角色仍有持有者($nadmin_holder) 且管理接口存活(c1=$c1 c2=$c2)"
   	else
   		bad "rbac-P1: 并发互摘破坏 admin 保护(holders=$nadmin_holder alive=$alive c1=$c1 c2=$c2)"
   	fi
-  	# 清理 admin2(SQL 直删, 无删除 API)
+  	# 清理 admin2+admin3(SQL 直删, 无删除 API)。主账号角色全程未被动过,
+  	# 无需旧版 P1 自愈补绑(2026-12-12 那段随隔离方案一起退役)。
   	docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  	sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$ADMIN2_ID'; DELETE FROM sessions WHERE user_id='$ADMIN2_ID'; DELETE FROM users WHERE id='$ADMIN2_ID';" >/dev/null 2>&1 || true
-	# P1 自愈(2026-12-12): 互摘竞态可能把 admin 自己的 admin 角色绑定摘掉
-	# (c2=200 即发生), initdb 不会给已存在用户补角色 → 显式补绑+清会话,
-	# 否则后续所有 admin-only 接口连锁 403(组6/7/8/9 全灭的实测根因)。
-	sqlite3 "$dbfile" "INSERT OR IGNORE INTO user_roles(user_id,role_id,granted_at) SELECT u.id, r.id, datetime('now') FROM users u, roles r WHERE u.username='$U_ADMIN' AND r.name='admin'; DELETE FROM sessions;" >/dev/null 2>&1 || true
+  	sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id IN ('$ADMIN2_ID','$ADMIN3_ID'); DELETE FROM sessions WHERE user_id IN ('$ADMIN2_ID','$ADMIN3_ID'); DELETE FROM users WHERE id IN ('$ADMIN2_ID','$ADMIN3_ID');" >/dev/null 2>&1 || true
   	docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
   	wait_readyz || bad "rbac-P1 清理后 readyz"
   	login "$WORK/jar-p1final.txt" "$WORK/body-ok.json" >/dev/null

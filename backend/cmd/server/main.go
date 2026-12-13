@@ -89,6 +89,9 @@ func main() {
 	// Complete 异步化后, 优雅退出前等后台合并收尾(WaitMerge)。
 	uploadSvc := service.NewUploadService(bizDB, shareRepoAdapter, accessRepoAdapter,
 		filepath.Join("/app/data", "uploads"), mounter)
+	// 2026-12-13: 合并终态审计注入(doMerge 成功/失败写 audit.db — slog 随容器
+	// 重启蒸发, 56GB 悬案后补的证据链)。adapter 把 service 层接口调到 audit.Logger。
+	uploadSvc.SetMergeAuditor(&mergeAuditorAdapter{logger: auditLogger})
 
 	// 阶段3: 上传中路径拦截 — 有活跃上传的路径禁止下载/写操作(409)
 	guard := func(shareID, userPath string) bool { return uploadSvc.HasActiveUploadOnPath(shareID, userPath) }
@@ -231,4 +234,20 @@ func main() {
 		logger.Error("server error", "err", err)
 		os.Exit(1)
 	}
+}
+
+// mergeAuditorAdapter 把 service.MergeAuditor 接到 *audit.Logger(2026-12-13)。
+// doMerge 在后台 goroutine 跑, 无 http.Request → IP 留空; username 由 Logger
+// 侧按 userID 反查? 不 — audit.Event.Username 允许空(历史事件同样可空),
+// resource/detail 已携带定位信息(uploadID 兜底路径 + size/sha256)。
+type mergeAuditorAdapter struct{ logger *audit.Logger }
+
+func (a mergeAuditorAdapter) LogMergeEvent(userID, action, resource, detail string, ok bool) {
+	a.logger.Log(audit.Event{
+		UserID:   userID,
+		Action:   action,
+		Resource: resource,
+		Detail:   detail,
+		Success:  ok,
+	})
 }
