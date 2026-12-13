@@ -16,6 +16,9 @@
 
 export const CHUNK_SIZE = 32 * 1024 * 1024 // 32MB, 与后端 ChunkSize 一致(2026-12-09 问题四)
 const MAX_CONCURRENT = 3
+// 合并轮询窗口(2026-12-13): 10min → 60min。超大文件合并超窗不再报红,
+// 转 merging 黄态(见 run() 第 4 步注释)。
+export const MERGE_POLL_TIMEOUT_MS = 60 * 60 * 1000
 
 export interface UploadTaskState {
   uploadId: string
@@ -23,7 +26,8 @@ export interface UploadTaskState {
   totalSize: number
   chunkCount: number
   sentChunks: Set<number>
-  state: 'pending' | 'uploading' | 'paused' | 'done' | 'error'
+  // merging(2026-12-13): 分片已 100% 送达, 服务器后台合并中 — 不是错误态。
+  state: 'pending' | 'uploading' | 'paused' | 'merging' | 'done' | 'error'
   error?: string
 }
 
@@ -71,6 +75,10 @@ export class ChunkUploader {
   private onProgress: ProgressFn
   private abortCtrl: AbortController | null = null
   private paused = false
+  // run() 合并轮询超窗转 merging 时置真(2026-12-13): start() 据此不把任务
+  // 覆盖成 done。TS 对 this.task.state 的跨函数窄化不认 run() 里的赋值,
+  // 用显式布尔标志绕开(narrowing 只看得到构造时的字面量类型)。
+  private mergeTimedOut = false
   private task: UploadTaskState
 
   constructor(
@@ -118,8 +126,11 @@ export class ChunkUploader {
     this.onProgress(0, this.task.chunkCount, 'uploading')
     try {
       await this.run()
-      this.task.state = 'done'
-      this.onProgress(this.task.chunkCount, this.task.chunkCount, 'done')
+      // run() 超时转 merging 时不覆盖成 done(2026-12-13 假红修复)。
+      if (!this.mergeTimedOut) {
+        this.task.state = 'done'
+        this.onProgress(this.task.chunkCount, this.task.chunkCount, 'done')
+      }
     } catch (e) {
       if (this.paused) return // pause 触发的 abort 不算错误
       this.task.state = 'error'
@@ -181,23 +192,34 @@ export class ChunkUploader {
     await Promise.all(workers)
 
     // 4. complete(2026-12-09 review 修复: 合并异步化 — 后端返回 202(merging),
-    //    这里轮询 status 等终态 completed/merge_failed, 最长 10 分钟(大文件合并期;
-    //    上限已提到 1TB, 超大文件合并可能超此窗口 — 轮询超时后可手动刷新状态)。
+    //    这里轮询 status 等终态 completed/merge_failed。
     //    旧版同步等合并完成会挂死 HTTP 请求(WriteTimeout 300s 必炸)。
+    //    2026-12-13 超时假红修复(老大实测 56GB 文件合并超 10min, NAS 上实际成功):
+    //    - 轮询窗口 10min → 60min(CIFS 顺序写 ~100MB/s 量级, 1TB 理论上限 ~3h,
+    //      60min 覆盖绝大多数真实场景);
+    //    - 超窗不再抛错报红 — 转 merging 黄态收尾(分片已 100% 送达, 后端还在
+    //      合并, 页面提示稍后刷新; 重复上传反而撞 ErrUploadInProgress 409)。
     await apiJSON(`/api/uploads/${this.task.uploadId}/complete`, {
       method: 'POST',
       headers: { 'X-CSRF-Token': this.csrfToken },
     })
-    const deadline = Date.now() + 10 * 60 * 1000
+    const deadline = Date.now() + MERGE_POLL_TIMEOUT_MS
     for (;;) {
       const st = await apiJSON<{ state: string }>(
         `/api/uploads/${this.task.uploadId}/status`,
       )
       if (st.state === 'completed') break
       if (st.state === 'merge_failed') throw new Error('merge failed on server (see server log)')
-      if (Date.now() > deadline) throw new Error('merge timeout (10min)')
+      if (Date.now() > deadline) {
+        // 合并仍在进行: 不报红。转 merging 黄态, UI 提示稍后刷新。
+        this.mergeTimedOut = true
+        this.task.state = 'merging'
+        this.onProgress(this.task.chunkCount, this.task.chunkCount, 'merging')
+        return
+      }
       await new Promise((r) => setTimeout(r, 2000))
     }
+    // complete 响应即可能已是 merging(后端幂等), status 确认终态后才算 done。
   }
 
   private allChunks(): number[] {

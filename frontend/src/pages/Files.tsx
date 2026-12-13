@@ -71,7 +71,7 @@ export default function FilesPage() {
     name: string
     sent: number
     total: number
-    state: 'uploading' | 'paused' | 'done' | 'error'
+    state: 'uploading' | 'paused' | 'merging' | 'done' | 'error'
     error?: string
   } | null>(null)
   const uploaderRef = useRef<ChunkUploader | null>(null)
@@ -98,6 +98,32 @@ export default function FilesPage() {
           uploaderRef.current = null
           refresh()
         }, 800)
+      }
+      // merging 黄态(2026-12-13): 分片已传完, 服务器后台合并中。
+      // 不报红、不清除进度条; 每 30s 探测一次 status, completed → 刷新列表,
+      // merge_failed → 转红报错。用户也可手动刷新页面查看。
+      if (state === 'merging' && uploaderRef.current) {
+        const upId = uploaderRef.current.getState().uploadId
+        const probe = async () => {
+          try {
+            // 与 upload.ts 同源的裸 fetch(带 cookie); api.ts 的 request 是私有函数未导出
+            const res = await fetch(`/api/uploads/${upId}/status`, { credentials: 'include' })
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            const st = (await res.json()) as { state: string }
+            if (st.state === 'completed') {
+              setUploading(null)
+              uploaderRef.current = null
+              refresh()
+            } else if (st.state === 'merge_failed') {
+              setUploading((u) => u && { ...u, state: 'error', error: 'merge failed on server (see server log)' })
+            } else {
+              setTimeout(probe, 30000)
+            }
+          } catch {
+            setTimeout(probe, 30000) // 探测失败(网络抖动等)继续等, 不报红
+          }
+        }
+        setTimeout(probe, 30000)
       }
     })
     uploaderRef.current = up
@@ -391,6 +417,7 @@ export default function FilesPage() {
               <span className="font-medium">
                 {uploading.state === 'uploading' && '⬆ 上传中'}
                 {uploading.state === 'paused' && '⏸ 已暂停'}
+                {uploading.state === 'merging' && '🟡 服务器后台合并中'}
                 {uploading.state === 'done' && '✅ 上传完成'}
                 {uploading.state === 'error' && '❌ 上传失败'}
                 ：{uploading.name}
@@ -403,11 +430,19 @@ export default function FilesPage() {
             <div className="h-2 w-full overflow-hidden rounded bg-gray-200">
               <div
                 className={`h-full transition-all ${
-                  uploading.state === 'error' ? 'bg-red-500' : uploading.state === 'done' ? 'bg-green-500' : 'bg-blue-500'
+                  uploading.state === 'error' ? 'bg-red-500'
+                    : uploading.state === 'done' ? 'bg-green-500'
+                    : uploading.state === 'merging' ? 'bg-yellow-400'
+                    : 'bg-blue-500'
                 }`}
                 style={{ width: `${uploading.total ? (uploading.sent / uploading.total) * 100 : 0}%` }}
               />
             </div>
+            {uploading.state === 'merging' && (
+              <div className="mt-1 text-xs text-yellow-700">
+                大文件正在服务器后台合并，请稍后刷新页面查看，请勿重复上传。
+              </div>
+            )}
             {uploading.error && <div className="mt-1 text-xs text-red-600">{uploading.error}</div>}
             <div className="mt-2 flex gap-2">
               {uploading.state === 'uploading' && (
