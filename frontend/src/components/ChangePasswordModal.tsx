@@ -50,8 +50,8 @@ export default function ChangePasswordModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40">
-      <div className="w-96 rounded-lg bg-white p-6 shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40 p-4">
+      <div className="w-full max-w-sm rounded-lg bg-white p-6 shadow-xl">
         <h3 className="mb-1 text-lg font-bold">
           {forced ? '首次登录 — 必须修改密码' : '修改密码'}
         </h3>

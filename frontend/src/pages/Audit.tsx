@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, AuditEvent } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import AppHeader from '../components/AppHeader'
 
 const ACTION_LABELS: Record<string, string> = {
   login_success: '登录成功',
@@ -68,14 +69,18 @@ export default function AuditPage() {
 
   return (
     <div className="min-h-screen bg-gray-50">
-      <header className="flex items-center justify-between border-b bg-white px-6 py-4">
-        <div className="flex items-center gap-4">
-          <button onClick={() => navigate('/shares')} className="text-blue-600 hover:underline">
+      <AppHeader
+        title="审计日志"
+        back={
+          <button onClick={() => navigate('/shares')} className="shrink-0 whitespace-nowrap text-blue-600 hover:underline">
             ← 共享列表
           </button>
-          <h1 className="text-xl font-bold">审计日志</h1>
-        </div>
-        <div className="flex items-center gap-4">
+        }
+      />
+
+      <main className="mx-auto max-w-6xl p-4 md:p-6">
+        {/* 工具栏(移动端可换行) */}
+        <div className="mb-4 flex flex-wrap items-center gap-2">
           <select
             value={limit}
             onChange={(e) => {
@@ -92,15 +97,11 @@ export default function AuditPage() {
           </select>
           <button
             onClick={() => load(limit)}
-            className="rounded border px-3 py-1 text-sm hover:bg-gray-100"
+            className="whitespace-nowrap rounded border px-3 py-1 text-sm hover:bg-gray-100"
           >
             刷新
           </button>
-          <span className="text-sm text-gray-500">{user?.username}</span>
         </div>
-      </header>
-
-      <main className="mx-auto max-w-6xl p-6">
         {loading && <div className="text-gray-500">加载中…</div>}
         {error && <div className="rounded bg-red-50 px-4 py-3 text-red-600">{error}</div>}
         {!loading && !error && events.length === 0 && (

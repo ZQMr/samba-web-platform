@@ -1,43 +1,38 @@
 import { useEffect, useState, FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { api, RoleView, UserView, ShareView } from '../lib/api'
-import { useAuth } from '../lib/auth'
+import AppHeader from '../components/AppHeader'
 
 // AdminPage — 管理后台(2026-12-11 RBAC)。仅 admin 角色可见(App.tsx 路由守卫
 // + 后端 requireAdmin 双重强制; 这里隐藏入口只是 UX)。
 // Tabs: 用户管理 / 角色管理。
 export default function AdminPage() {
   const [tab, setTab] = useState<'users' | 'roles'>('users')
-  const { user, logout } = useAuth()
 
   return (
     <div className="min-h-screen bg-gray-50">
-      <header className="flex items-center justify-between border-b bg-white px-6 py-4">
-        <div className="flex items-center gap-4">
-          <h1 className="text-xl font-bold">管理后台</h1>
+      <AppHeader
+        title="管理后台"
+        back={<Link to="/shares" className="shrink-0 whitespace-nowrap text-sm text-blue-600 hover:underline">← 返回共享列表</Link>}
+        left={
           <nav className="flex gap-1">
             <button
               onClick={() => setTab('users')}
-              className={`rounded px-3 py-1.5 text-sm ${tab === 'users' ? 'bg-blue-600 text-white' : 'hover:bg-gray-100'}`}
+              className={`whitespace-nowrap rounded px-3 py-1.5 text-sm ${tab === 'users' ? 'bg-blue-600 text-white' : 'hover:bg-gray-100'}`}
             >
               用户管理
             </button>
             <button
               onClick={() => setTab('roles')}
-              className={`rounded px-3 py-1.5 text-sm ${tab === 'roles' ? 'bg-blue-600 text-white' : 'hover:bg-gray-100'}`}
+              className={`whitespace-nowrap rounded px-3 py-1.5 text-sm ${tab === 'roles' ? 'bg-blue-600 text-white' : 'hover:bg-gray-100'}`}
             >
               角色管理
             </button>
           </nav>
-        </div>
-        <div className="flex items-center gap-3">
-          <Link to="/shares" className="text-sm text-blue-600 hover:underline">← 返回共享列表</Link>
-          <span className="text-sm text-gray-500">{user?.username}</span>
-          <button onClick={logout} className="rounded border px-3 py-1 text-sm hover:bg-gray-100">退出</button>
-        </div>
-      </header>
+        }
+      />
 
-      <main className="mx-auto max-w-6xl p-6">
+      <main className="mx-auto max-w-6xl p-4 md:p-6">
         {tab === 'users' ? <UsersTab /> : <RolesTab />}
       </main>
     </div>
@@ -85,24 +80,24 @@ function UsersTab() {
   return (
     <div>
       {error && <div className="mb-4 rounded bg-red-50 px-4 py-3 text-red-600">{error}</div>}
-      <div className="mb-4 flex items-center justify-between">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">用户列表</h2>
-        <button onClick={() => setShowCreate(true)} className="rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
+        <button onClick={() => setShowCreate(true)} className="shrink-0 whitespace-nowrap rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
           + 新建用户
         </button>
       </div>
 
       {loading && <div className="text-gray-500">加载中…</div>}
       {!loading && (
-        <div className="overflow-hidden rounded-lg bg-white shadow-sm">
-          <table className="w-full">
+        <div className="overflow-x-auto rounded-lg bg-white shadow-sm">
+          <table className="w-full min-w-[640px]">
             <thead className="bg-gray-50">
               <tr>
-                <th className="px-4 py-3 text-left text-sm font-medium text-gray-700">用户名</th>
-                <th className="px-4 py-3 text-left text-sm font-medium text-gray-700">显示名</th>
-                <th className="px-4 py-3 text-left text-sm font-medium text-gray-700">角色</th>
-                <th className="px-4 py-3 text-left text-sm font-medium text-gray-700">状态</th>
-                <th className="px-4 py-3 text-right text-sm font-medium text-gray-700">操作</th>
+                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">用户名</th>
+                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">显示名</th>
+                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">角色</th>
+                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">状态</th>
+                <th className="whitespace-nowrap px-4 py-3 text-right text-sm font-medium text-gray-700">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y">
@@ -126,10 +121,10 @@ function UsersTab() {
                       <span className="ml-1 rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-700" title="首次登录需强制改密">待改密</span>
                     ) : null}
                   </td>
-                  <td className="px-4 py-3 text-right">
-                    <div className="flex justify-end gap-1">
-                      <button onClick={() => setRoleTarget(u)} className="rounded border px-2 py-1 text-xs hover:bg-gray-100">分配角色</button>
-                      <button onClick={() => setResetTarget(u)} className="rounded border px-2 py-1 text-xs hover:bg-gray-100">重置密码</button>
+                  <td className="whitespace-nowrap px-4 py-3 text-right">
+                    <div className="flex flex-nowrap justify-end gap-1">
+                      <button onClick={() => setRoleTarget(u)} className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100">分配角色</button>
+                      <button onClick={() => setResetTarget(u)} className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100">重置密码</button>
                     </div>
                   </td>
                 </tr>
@@ -316,9 +311,9 @@ function RolesTab() {
   return (
     <div>
       {error && <div className="mb-4 rounded bg-red-50 px-4 py-3 text-red-600">{error}</div>}
-      <div className="mb-4 flex items-center justify-between">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">角色列表</h2>
-        <button onClick={() => setShowCreate(true)} className="rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
+        <button onClick={() => setShowCreate(true)} className="shrink-0 whitespace-nowrap rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
           + 新建角色
         </button>
       </div>
@@ -328,21 +323,21 @@ function RolesTab() {
         <div className="space-y-3">
           {roles.map((r) => (
             <div key={r.id} className="rounded-lg bg-white p-4 shadow-sm">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium">{r.display_name || r.name}</span>
-                    <span className="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">{r.name}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="break-all font-medium">{r.display_name || r.name}</span>
+                    <span className="whitespace-nowrap rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">{r.name}</span>
                     {r.is_builtin && (
-                      <span className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-700" title="内置保留角色: 不可删除/改名/降级">内置</span>
+                      <span className="whitespace-nowrap rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-700" title="内置保留角色: 不可删除/改名/降级">内置</span>
                     )}
                   </div>
-                  {r.description && <div className="mt-1 text-sm text-gray-500">{r.description}</div>}
+                  {r.description && <div className="mt-1 break-all text-sm text-gray-500">{r.description}</div>}
                 </div>
-                <div className="flex gap-1">
-                  <button onClick={() => setEditTarget(r)} className="rounded border px-2 py-1 text-xs hover:bg-gray-100">授权共享盘</button>
+                <div className="flex shrink-0 gap-1">
+                  <button onClick={() => setEditTarget(r)} className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100">授权共享盘</button>
                   {!r.is_builtin && (
-                    <button onClick={() => doDelete(r)} className="rounded border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50">删除</button>
+                    <button onClick={() => doDelete(r)} className="whitespace-nowrap rounded border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50">删除</button>
                   )}
                 </div>
               </div>
@@ -473,9 +468,9 @@ function RoleSharesModal({ role, shares, onClose, onDone }: {
           const enabled = g.can_read || g.can_write
           return (
             <div key={id} className="rounded border px-3 py-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-sm">{shareName(id)} <span className="text-xs text-gray-400">({id})</span></span>
-                <div className="flex gap-3">
+                <div className="flex shrink-0 gap-3">
                   <label className="flex items-center gap-1 text-sm">
                     <input type="checkbox" checked={g.can_read} onChange={() => toggle(id, 'can_read')} />
                     读
@@ -517,8 +512,8 @@ function RoleSharesModal({ role, shares, onClose, onDone }: {
 
 function Modal({ title, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40">
-      <div className="max-h-[85vh] w-[28rem] overflow-y-auto rounded-lg bg-white p-6 shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40 p-4">
+      <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-lg bg-white p-6 shadow-xl">
         <h3 className="mb-4 text-lg font-bold">{title}</h3>
         {children}
       </div>

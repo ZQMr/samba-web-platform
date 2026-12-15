@@ -33,11 +33,11 @@ export default function CapacityBar({ usage, compact }: Props) {
 
   return (
     <div className="w-full">
-      <div className="mb-1 flex items-center justify-between text-xs">
-        <span className={textColor}>
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 text-xs">
+        <span className={`whitespace-nowrap ${textColor}`}>
           已用 {formatBytes(usage.used_bytes)} / {formatBytes(usage.total_bytes)} ({pct}%)
         </span>
-        <span className={textColor}>剩余 {formatBytes(usage.free_bytes)}</span>
+        <span className={`whitespace-nowrap ${textColor}`}>剩余 {formatBytes(usage.free_bytes)}</span>
       </div>
       <div className="h-2 w-full overflow-hidden rounded-full bg-gray-200">
         <div className={`h-full ${color}`} style={{ width: `${pct}%` }} />

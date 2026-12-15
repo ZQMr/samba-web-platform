@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { api, FileEntry, DiskUsage } from '../lib/api'
-import { useAuth } from '../lib/auth'
+import AppHeader from '../components/AppHeader'
 import { ChunkUploader } from '../lib/upload'
 import CapacityBar, { formatBytes } from '../components/CapacityBar'
 import PreviewModal, { PreviewTarget } from '../components/PreviewModal'
@@ -41,7 +41,6 @@ interface ConfirmState {
 export default function FilesPage() {
   const { shareId } = useParams<{ shareId: string }>()
   const navigate = useNavigate()
-  const { user, logout } = useAuth()
 
   const [path, setPath] = useState('')
   const [entries, setEntries] = useState<FileEntry[]>([])
@@ -314,60 +313,33 @@ export default function FilesPage() {
 
   return (
     <div className="min-h-screen bg-gray-50">
-      <header className="flex items-center justify-between border-b bg-white px-6 py-4">
-        <div className="flex items-center gap-4">
-          <button onClick={() => navigate('/shares')} className="text-blue-600 hover:underline">
+      <AppHeader
+        title="文件浏览"
+        back={
+          <button onClick={() => navigate('/shares')} className="shrink-0 whitespace-nowrap text-blue-600 hover:underline">
             ← 共享列表
           </button>
-          <h1 className="text-xl font-bold">文件浏览</h1>
-        </div>
-        <div className="flex items-center gap-4">
-          {user?.is_admin && (
-            <button onClick={() => navigate('/audit')} className="text-sm text-blue-600 hover:underline">
-              审计日志
-            </button>
-          )}
-          {user?.is_admin && (
-            <button onClick={() => navigate('/admin')} className="text-sm text-blue-600 hover:underline">
-              管理后台
-            </button>
-          )}
-          {user?.ip && (
-            <span className="rounded bg-gray-100 px-2 py-1 text-xs text-gray-600" title="你的访问 IP(登录时记录)">
-              IP {user.ip}
-            </span>
-          )}
-          {/* RBAC: 用户名 + 角色名 */}
-          <span className="text-sm text-gray-700">
-            {user?.username}
-            {user?.roles && user.roles.length > 0 && (
-              <span className="ml-1 rounded bg-indigo-100 px-1.5 py-0.5 text-xs text-indigo-700">{user.roles.join(' / ')}</span>
-            )}
-          </span>
-          <button onClick={logout} className="rounded border px-3 py-1 text-sm hover:bg-gray-100">
-            退出
-          </button>
-        </div>
-      </header>
+        }
+      />
 
-      <main className="mx-auto max-w-5xl p-6">
+      <main className="mx-auto max-w-5xl p-4 md:p-6">
         {/* 容量条 */}
         {diskUsage && (
           <div className="mb-4 rounded-lg bg-white p-4 shadow-sm">
             <CapacityBar usage={diskUsage} />
           </div>
         )}
-        {/* 面包屑 */}
-        <nav className="mb-4 text-sm">
-          <button onClick={() => setPath('')} className="text-blue-600 hover:underline">
+        {/* 面包屑(移动端可换行) */}
+        <nav className="mb-4 flex flex-wrap items-center text-sm">
+          <button onClick={() => setPath('')} className="whitespace-nowrap text-blue-600 hover:underline">
             根目录
           </button>
           {breadcrumbs.map((crumb, i) => (
-            <span key={i}>
+            <span key={i} className="flex items-center">
               <span className="mx-2 text-gray-400">/</span>
               <button
                 onClick={() => setPath(breadcrumbs.slice(0, i + 1).join('/'))}
-                className="text-blue-600 hover:underline"
+                className="break-all text-left text-blue-600 hover:underline"
               >
                 {crumb}
               </button>
@@ -377,17 +349,17 @@ export default function FilesPage() {
 
         {/* 操作栏(RBAC: 无 can_write 权限时整个写操作栏隐藏 — 后端仍有 403 强制) */}
         {canWrite && (
-        <div className="mb-4 flex items-center gap-2">
+        <div className="mb-4 flex flex-wrap items-center gap-2">
           <button
             onClick={() => { setShowMkdir(true); setActionError('') }}
-            className="rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700"
+            className="shrink-0 whitespace-nowrap rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700"
           >
             + 新建目录
           </button>
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={!!uploading && uploading.state === 'uploading'}
-            className="rounded bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700 disabled:opacity-50"
+            className="shrink-0 whitespace-nowrap rounded bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700 disabled:opacity-50"
           >
             ⬆ 上传文件
           </button>
@@ -461,7 +433,7 @@ export default function FilesPage() {
 
         {/* 新建目录输入框(RBAC: canWrite 才允许打开) */}
         {showMkdir && canWrite && (
-          <div className="mb-4 flex items-center gap-2 rounded-lg bg-white p-3 shadow-sm">
+          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg bg-white p-3 shadow-sm">
             <input
               autoFocus
               value={mkdirName}
@@ -503,8 +475,8 @@ export default function FilesPage() {
         )}
 
         {!loading && !error && (
-          <div className="overflow-hidden rounded-lg bg-white shadow-sm">
-            <table className="w-full">
+          <div className="overflow-x-auto rounded-lg bg-white shadow-sm">
+            <table className="w-full min-w-[560px]">
               <thead className="bg-gray-50">
                 <tr>
                   <th
@@ -558,7 +530,7 @@ export default function FilesPage() {
                     <tr key={entry.name} className="hover:bg-gray-50">
                       <td className="px-4 py-3">
                         {renamingPath === entryPath ? (
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <input
                               autoFocus
                               value={renameValue}
@@ -578,7 +550,7 @@ export default function FilesPage() {
                             </button>
                             <button
                               onClick={() => setRenamingPath(null)}
-                              className="rounded border px-2 py-1 text-xs hover:bg-gray-100"
+                              className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100"
                             >
                               取消
                             </button>
@@ -586,26 +558,26 @@ export default function FilesPage() {
                         ) : entry.is_dir ? (
                           <button
                             onClick={() => setPath(entryPath)}
-                            className="flex items-center gap-2 text-blue-600 hover:underline"
+                            className="flex items-center gap-2 break-all text-left text-blue-600 hover:underline"
                           >
-                            <span>📁</span>
+                            <span className="shrink-0">📁</span>
                             <span>{entry.name}</span>
                           </button>
                         ) : (
-                          <div className="flex items-center gap-2">
-                            <span>📄</span>
+                          <div className="flex items-center gap-2 break-all">
+                            <span className="shrink-0">📄</span>
                             <span>{entry.name}</span>
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-right text-sm text-gray-600">
+                      <td className="whitespace-nowrap px-4 py-3 text-right text-sm text-gray-600">
                         {entry.is_dir ? '-' : formatSize(entry.size)}
                       </td>
-                      <td className="px-4 py-3 text-right text-sm text-gray-600">
+                      <td className="whitespace-nowrap px-4 py-3 text-right text-sm text-gray-600">
                         {formatDate(entry.mod_time)}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="flex items-center justify-end gap-1">
+                        <div className="flex flex-nowrap items-center justify-end gap-1">
                           {!entry.is_dir && (() => {
                             const kind = mediaKind(entry.name)
                             return (
@@ -614,7 +586,7 @@ export default function FilesPage() {
                                 {kind && canPreview(kind, entry.size) && (
                                   <button
                                     onClick={() => handlePreview(entry, entryPath)}
-                                    className="rounded border border-purple-300 px-2 py-1 text-xs text-purple-700 hover:bg-purple-50"
+                                    className="whitespace-nowrap rounded border border-purple-300 px-2 py-1 text-xs text-purple-700 hover:bg-purple-50"
                                     title={kind === 'text' ? '文本预览' : kind === 'image' ? '图片预览' : '网页内播放'}
                                   >
                                     {kind === 'video' || kind === 'audio' ? '▶ 网页播放' : '预览'}
@@ -624,7 +596,7 @@ export default function FilesPage() {
                                 {(kind === 'video' || kind === 'audio') && (
                                   <button
                                     onClick={() => handleLocalPlay(entry, entryPath)}
-                                    className="rounded border border-green-300 px-2 py-1 text-xs text-green-700 hover:bg-green-50"
+                                    className="whitespace-nowrap rounded border border-green-300 px-2 py-1 text-xs text-green-700 hover:bg-green-50"
                                     title="生成 M3U 直链, 交给本地播放器(PotPlayer/VLC)播放"
                                   >
                                     ⬇ 本地播放
@@ -636,7 +608,7 @@ export default function FilesPage() {
                           {!entry.is_dir && (
                             <button
                               onClick={() => handleDownload(entryPath)}
-                              className="rounded border px-2 py-1 text-xs hover:bg-gray-100"
+                              className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100"
                             >
                               下载
                             </button>
@@ -645,7 +617,7 @@ export default function FilesPage() {
                           {canWrite && (
                             <button
                               onClick={() => { setRenamingPath(entryPath); setRenameValue(entry.name) }}
-                              className="rounded border px-2 py-1 text-xs hover:bg-gray-100"
+                              className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100"
                             >
                               重命名
                             </button>
@@ -660,7 +632,7 @@ export default function FilesPage() {
                                 setConfirmRecursive(false)
                                 setActionError('')
                               }}
-                              className="rounded border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50"
+                              className="whitespace-nowrap rounded border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50"
                             >
                               删除
                             </button>
@@ -683,8 +655,8 @@ export default function FilesPage() {
 
       {/* 删除二次确认弹窗 */}
       {confirmState && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40">
-          <div className="w-96 rounded-lg bg-white p-6 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40 p-4">
+          <div className="w-full max-w-sm rounded-lg bg-white p-6 shadow-xl">
             <h3 className="mb-2 text-lg font-bold">确认删除</h3>
             <p className="mb-4 text-sm text-gray-600">
               确定要删除 <span className="font-mono font-medium">{confirmState.path}</span> 吗？

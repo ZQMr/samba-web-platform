@@ -2,12 +2,10 @@
 // 删除的文件先移入共享盘隐藏目录 .trash/(30 天自动清理), 这里支持恢复与彻底删除。
 // 可见性由后端强制(本人删除的 + admin 看全部), 本页只是 UX 入口。
 import { useCallback, useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
 import { api, type TrashItem } from '../lib/api'
-import { useAuth } from '../lib/auth'
+import AppHeader from '../components/AppHeader'
 
 export default function TrashPage() {
-  const { user, logout } = useAuth()
   const [items, setItems] = useState<TrashItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -82,22 +80,9 @@ export default function TrashPage() {
 
   return (
     <div className="min-h-screen bg-gray-50">
-      <header className="flex items-center justify-between border-b bg-white px-6 py-4">
-        <div className="flex items-center gap-4">
-          <h1 className="text-xl font-bold">回收站</h1>
-          <Link to="/shares" className="text-sm text-blue-600 hover:underline">
-            ← 返回共享列表
-          </Link>
-        </div>
-        <div className="flex items-center gap-4">
-          <span className="text-sm text-gray-700">{user?.username}</span>
-          <button onClick={logout} className="rounded border px-3 py-1 text-sm hover:bg-gray-100">
-            退出
-          </button>
-        </div>
-      </header>
+      <AppHeader title="回收站" />
 
-      <main className="p-6">
+      <main className="p-4 md:p-6">
         <p className="mb-4 text-sm text-gray-500">
           删除的文件会先移入回收站(隐藏目录 .trash/), 保留 30 天后自动彻底清理。只有删除者本人和管理员能看到这些条目。
         </p>
@@ -112,16 +97,16 @@ export default function TrashPage() {
           <div className="py-12 text-center text-gray-400">回收站是空的</div>
         ) : (
           <div className="overflow-x-auto rounded-lg border bg-white">
-            <table className="w-full text-sm">
+            <table className="w-full min-w-[720px] text-sm">
               <thead>
                 <tr className="border-b bg-gray-50 text-left text-gray-500">
-                  <th className="px-4 py-3 font-medium">文件名</th>
-                  <th className="px-4 py-3 font-medium">共享</th>
-                  <th className="px-4 py-3 font-medium">原目录</th>
-                  <th className="px-4 py-3 font-medium">类型</th>
-                  <th className="px-4 py-3 font-medium">大小</th>
-                  <th className="px-4 py-3 font-medium">删除时间</th>
-                  <th className="px-4 py-3 font-medium">操作</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-medium">文件名</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-medium">共享</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-medium">原目录</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-medium">类型</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-medium">大小</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-medium">删除时间</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-medium">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -131,27 +116,27 @@ export default function TrashPage() {
                     : '/'
                   return (
                     <tr key={item.id} className="border-b last:border-0 hover:bg-gray-50">
-                      <td className="px-4 py-3 font-mono">
+                      <td className="whitespace-nowrap px-4 py-3 font-mono">
                         {item.original_path.split('/').pop()}
                       </td>
-                      <td className="px-4 py-3">{item.share_id}</td>
-                      <td className="px-4 py-3 font-mono text-gray-500">{dir}</td>
-                      <td className="px-4 py-3">{item.is_dir ? '目录' : '文件'}</td>
-                      <td className="px-4 py-3">{formatSize(item.size)}</td>
-                      <td className="px-4 py-3 text-gray-500">{formatDate(item.deleted_at)}</td>
+                      <td className="whitespace-nowrap px-4 py-3">{item.share_id}</td>
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-gray-500">{dir}</td>
+                      <td className="whitespace-nowrap px-4 py-3">{item.is_dir ? '目录' : '文件'}</td>
+                      <td className="whitespace-nowrap px-4 py-3">{formatSize(item.size)}</td>
+                      <td className="whitespace-nowrap px-4 py-3 text-gray-500">{formatDate(item.deleted_at)}</td>
                       <td className="px-4 py-3">
-                        <div className="flex gap-2">
+                        <div className="flex flex-nowrap gap-2">
                           <button
                             onClick={() => doRestore(item)}
                             disabled={busyId === item.id}
-                            className="rounded border border-blue-300 px-3 py-1 text-blue-600 hover:bg-blue-50 disabled:opacity-50"
+                            className="whitespace-nowrap rounded border border-blue-300 px-3 py-1 text-blue-600 hover:bg-blue-50 disabled:opacity-50"
                           >
                             {busyId === item.id ? '处理中…' : '恢复'}
                           </button>
                           <button
                             onClick={() => setPurgeConfirm(item)}
                             disabled={busyId === item.id}
-                            className="rounded border border-red-300 px-3 py-1 text-red-600 hover:bg-red-50 disabled:opacity-50"
+                            className="whitespace-nowrap rounded border border-red-300 px-3 py-1 text-red-600 hover:bg-red-50 disabled:opacity-50"
                           >
                             彻底删除
                           </button>
@@ -168,10 +153,10 @@ export default function TrashPage() {
 
       {/* 彻底删除二次确认 */}
       {purgeConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40">
-          <div className="w-96 rounded-lg bg-white p-6 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40 p-4">
+          <div className="w-full max-w-sm rounded-lg bg-white p-6 shadow-xl">
             <h3 className="mb-2 text-lg font-bold">确认彻底删除</h3>
-            <p className="mb-4 text-sm text-gray-600">
+            <p className="mb-4 break-all text-sm text-gray-600">
               <span className="font-mono font-medium">{purgeConfirm.original_path}</span>{' '}
               将被永久物理删除, <span className="text-red-600">无法恢复</span>。确定继续吗？
             </p>
