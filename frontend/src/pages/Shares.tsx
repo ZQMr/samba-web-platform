@@ -4,6 +4,7 @@ import { useAuth } from '../lib/auth'
 import AppHeader from '../components/AppHeader'
 import CapacityBar from '../components/CapacityBar'
 import ChangePasswordModal from '../components/ChangePasswordModal'
+import Icon from '../components/icons'
 
 // 容量自动刷新(2026-12-13): 每 5s 拉轻量 /api/shares/usage, 只更新容量条数值。
 // 静默容错: 失败不弹窗不打断操作, 下个周期自动重试; 卸载时 clearInterval。
@@ -58,7 +59,7 @@ export default function SharesPage() {
   useSharesUsagePolling(shares.length, setShares)
 
   return (
-    <div className="min-h-screen bg-gray-50">
+    <div className="min-h-screen bg-base-100">
       <AppHeader title="共享列表" onChangePwd={() => setShowChangePwd(true)} />
 
       {/* 默认密码强制修改弹窗(不可取消, 只能改密或登出) */}
@@ -85,40 +86,49 @@ export default function SharesPage() {
       )}
 
       <main className="mx-auto max-w-3xl p-4 md:p-6">
-        {loading && <div className="text-gray-500">加载中…</div>}
-        {error && <div className="rounded bg-red-50 px-4 py-3 text-red-600">{error}</div>}
+        {loading && (
+          <div className="flex items-center justify-center gap-2 py-12 opacity-60">
+            <span className="loading loading-spinner loading-sm"></span>
+            加载中…
+          </div>
+        )}
+        {error && <div className="alert alert-error mb-4 text-sm"><span className="break-all">{error}</span></div>}
         {!loading && !error && shares.length === 0 && (
-          <div className="text-gray-500">暂无可见共享</div>
+          <div className="py-12 text-center opacity-60">
+            <Icon name="server" className="mx-auto mb-2 h-8 w-8" />
+            暂无可见共享
+          </div>
         )}
         <div className="space-y-3">
           {shares.map((s) => (
-            <div key={s.share_id} className="rounded-lg bg-white p-4 shadow-sm">
+            <div key={s.share_id} className="card border border-base-200 bg-base-100 p-4 shadow-sm">
               {/* 移动端改造: flex-wrap 允许徽章组换行堆叠; min-w-0 防长路径撑破 */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 flex-1 basis-full sm:basis-auto">
-                  <div className="break-all font-medium">{s.name}</div>
-                  <div className="break-all text-sm text-gray-500">
+                  <div className="flex items-center gap-2">
+                    <Icon name="server" className="h-5 w-5 shrink-0 text-primary" />
+                    <span className="break-all font-medium">{s.name}</span>
+                  </div>
+                  <div className="break-all text-sm opacity-60">
                     {s.share_id} · {s.mount_point}
                   </div>
                 </div>
               <div className="flex flex-wrap items-center gap-2">
                 {s.read_only && (
-                  <span className="whitespace-nowrap rounded bg-gray-100 px-2 py-1 text-xs text-gray-600">只读</span>
+                  <span className="badge badge-ghost badge-sm whitespace-nowrap">只读</span>
                 )}
                 {!s.read_only && !s.can_write && s.online && (
-                  <span className="whitespace-nowrap rounded bg-amber-100 px-2 py-1 text-xs text-amber-700" title="共享可浏览但当前账号无写权限">只读(无写权限)</span>
+                  <span className="badge badge-warning badge-outline badge-sm whitespace-nowrap" title="共享可浏览但当前账号无写权限">只读(无写权限)</span>
                 )}
-                <span
-                  className={`whitespace-nowrap rounded px-2 py-1 text-xs ${
-                    s.online ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'
-                  }`}
-                >
+                {/* 在线状态: 圆点 + 文字(在线=绿点, 离线=红点) */}
+                <span className={`badge badge-sm gap-1 whitespace-nowrap ${s.online ? 'badge-success badge-outline' : 'badge-error'}`}>
+                  <span className={`inline-block h-1.5 w-1.5 rounded-full ${s.online ? 'bg-success' : 'bg-error'}`} />
                   {s.online ? '在线' : '离线'}
                 </span>
                 {s.online && (
                   <button
                     onClick={() => window.location.href = `/files/${s.share_id}`}
-                    className="shrink-0 whitespace-nowrap rounded bg-blue-600 px-3 py-1 text-sm text-white hover:bg-blue-700"
+                    className="btn btn-primary btn-sm shrink-0 whitespace-nowrap"
                   >
                     浏览文件
                   </button>

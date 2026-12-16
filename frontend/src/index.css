@@ -2,6 +2,18 @@
 @tailwind components;
 @tailwind utilities;
 
+/* 主题换肤(2026-12-16): body 背景/文字不再硬编码灰阶, 改挂 daisyUI
+   主题变量 — 亮/暗双主题自动切换; 原有 @apply 语义(bg-gray-50/text-gray-900
+   的"页面底+深字")由 base-100/content 等价承接。 */
 body {
-  @apply bg-gray-50 text-gray-900;
+  @apply bg-base-100 text-base-content;
+}
+
+/* 登录页柔和渐变背景(纯 CSS, 零图片): 主色微光 + 底色渐变,
+   随 data-theme 自动换色(暗色下更收敛)。 */
+.login-bg {
+  background:
+    radial-gradient(1200px 600px at 20% -10%, color-mix(in oklab, var(--p) 14%, transparent), transparent 60%),
+    radial-gradient(900px 500px at 110% 110%, color-mix(in oklab, var(--s) 10%, transparent), transparent 55%),
+    linear-gradient(160deg, var(--b1) 0%, var(--b2) 100%);
 }

@@ -5,10 +5,13 @@ ARG BASE_IMAGE_PREFIX=docker.1ms.run/library/
 FROM ${BASE_IMAGE_PREFIX}node:20-alpine AS frontend
 WORKDIR /fe
 COPY frontend/package.json frontend/package-lock.json* ./
-# NODE_ENV=production 会让 npm 跳过 devDependencies(tsc/vite 装不上), 构建阶段必须显式覆盖
+# NODE_ENV=production 会让 npm 跳过 devDependencies(tsc/vite 装不上), 安装阶段必须显式覆盖。
+# 但构建阶段必须切回 production: 否则 vite 继承 NODE_ENV=development 会打出
+# dev-mode bundle(jsxDEV 不 tree-shake, 体积翻倍)。安装与构建分开设置。
 ENV NODE_ENV=development
 RUN npm install --no-audit --no-fund
 COPY frontend/ ./
+ENV NODE_ENV=production
 RUN npm run build
 
 FROM ${BASE_IMAGE_PREFIX}golang:1.24-alpine AS backend

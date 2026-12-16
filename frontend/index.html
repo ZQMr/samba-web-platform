@@ -1,9 +1,30 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="business">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Samba Web 平台</title>
+    <script>
+      // 主题防闪烁(2026-12-16): React 挂载前就把 data-theme 定下来。
+      // 与 src/lib/theme.ts 同一套规则: 用户选过就用选的; 'system' 按
+      // prefers-color-scheme 解析; 从未选过 → 默认 business(主推深色)。
+      (function () {
+        try {
+          var saved = localStorage.getItem('swp-theme')
+          var theme = saved
+          if (theme === 'system') {
+            var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+            theme = dark ? 'dark' : 'light'
+          }
+          if (theme !== 'business' && theme !== 'dark' && theme !== 'light' && theme !== 'synthwave') {
+            theme = 'business'
+          }
+          document.documentElement.setAttribute('data-theme', theme)
+        } catch (e) {
+          /* localStorage 不可用(隐私模式等)时保持 html 标签上的默认值 */
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

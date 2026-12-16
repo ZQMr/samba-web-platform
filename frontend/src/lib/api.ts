@@ -118,6 +118,18 @@ export interface TransferTask {
   finished_at?: string
 }
 
+// FE-RT2(2026-12-16 换肤轮): 会话过期处理。
+// api 层 401 时: 清掉 auth 里的 user(路由守卫随即把页面弹回 /login),
+// 避免"会话死了页面还杵着"的脑死亡状态; 错误照常抛出保留原文展示。
+// 登录页自身的 /api/auth/login 401(密码错误)不走这里 — 那条路径由
+// Login.tsx 的 try/catch 直接显示错误, 不会循环跳转(此时本来就在 /login)。
+let onSessionExpired: (() => void) | null = null
+
+/** auth.tsx 注入: 401 时清 user 状态的回调。 */
+export function setSessionExpiredHandler(fn: (() => void) | null) {
+  onSessionExpired = fn
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(BASE + path, {
     credentials: 'include',
@@ -125,7 +137,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   if (res.status === 401) {
-    // 会话失效 → 跳登录(由 App 路由守卫处理, 这里抛错即可)
+    // 会话失效 → 清 user 状态 + 跳登录(路由守卫兜底), 同时抛错保留展示
+    if (onSessionExpired) onSessionExpired()
     throw new Error('unauthorized')
   }
   if (!res.ok) {

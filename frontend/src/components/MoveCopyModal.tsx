@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, FileEntry, ShareView, TransferTask } from '../lib/api'
+import Modal from './Modal'
+import Icon from './icons'
 
-// MoveCopyModal — 移动/复制弹窗(2026-12-16)。
+// MoveCopyModal — 移动/复制弹窗(2026-12-16; 换肤轮迁统一 Modal)。
 //
 // 流程:
 //   1. 选模式(移动/复制)+ 目标共享(仅列出 can_write && online 的共享)
@@ -11,8 +13,8 @@ import { api, FileEntry, ShareView, TransferTask } from '../lib/api'
 //   4. 冲突(409)/越权(403)/父目录缺失(400) 明确提示, 不静默覆盖;
 //   5. 防自嵌: 目标是源目录本身或其子目录时禁用提交(后端同样 400 强制)。
 //
-// 移动端 375px: 弹窗 max-h + overflow-y-auto, 目录选择用按钮列表不用表格,
-// 所有长路径 break-all, 不溢出。
+// 弹窗外壳统一走 components/Modal(size=md): 三退路 + max-h 内滚 +
+// 375px 不溢出; 目录选择用按钮列表不用表格, 长路径 break-all。
 
 interface Props {
   srcShareId: string
@@ -159,215 +161,215 @@ export default function MoveCopyModal({ srcShareId, srcName, srcPath, isDir, csr
       ? Math.min(100, Math.round((task.entries_done / task.entries_total) * 100))
       : 0
 
+  const titleNode = phase === 'form' ? (
+    <span className="flex min-w-0 items-baseline gap-2">
+      <span>{mode === 'move' ? '📦 移动' : '📋 复制'}</span>
+      <span className="min-w-0 break-all font-mono text-sm font-normal opacity-60">{srcName}</span>
+    </span>
+  ) : (
+    <>
+      {task?.state === 'running' && '⏳ 传输中'}
+      {task?.state === 'completed' && '✅ 完成'}
+      {task?.state === 'failed' && '❌ 失败'}
+    </>
+  )
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40 p-3 md:p-4">
-      <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-lg bg-white p-4 shadow-xl md:p-6">
-        {phase === 'form' ? (
-          <>
-            <h3 className="mb-3 text-lg font-bold">
-              {mode === 'move' ? '📦 移动' : '📋 复制'}
-              <span className="ml-2 break-all font-mono text-sm font-normal text-gray-500">{srcName}</span>
-            </h3>
-
-            {/* 模式切换 */}
-            <div className="mb-3 flex gap-2">
-              <button
-                onClick={() => setMode('move')}
-                className={`flex-1 rounded px-3 py-1.5 text-sm ${mode === 'move' ? 'bg-blue-600 text-white' : 'border hover:bg-gray-100'}`}
-              >
-                移动(同共享秒完成)
-              </button>
-              <button
-                onClick={() => setMode('copy')}
-                className={`flex-1 rounded px-3 py-1.5 text-sm ${mode === 'copy' ? 'bg-blue-600 text-white' : 'border hover:bg-gray-100'}`}
-              >
-                复制(保留源)
-              </button>
-            </div>
-
-            {/* 目标共享 */}
-            <label className="mb-1 block text-sm font-medium text-gray-700">目标共享</label>
-            <select
-              value={dstShareId}
-              onChange={(e) => { setDstShareId(e.target.value); setDstDir(''); setDstDirInput(''); setBrowsePath('') }}
-              className="mb-3 w-full rounded border px-3 py-1.5 text-sm"
+    <Modal title={titleNode} onClose={onClose} size="md">
+      {phase === 'form' ? (
+        <>
+          {/* 模式切换 */}
+          <div className="mb-3 flex gap-2">
+            <button
+              onClick={() => setMode('move')}
+              className={`btn btn-sm flex-1 whitespace-nowrap ${mode === 'move' ? 'btn-primary' : ''}`}
             >
-              {shares.length === 0 && <option value="">(无可写共享)</option>}
-              {shares.map((s) => (
-                <option key={s.share_id} value={s.share_id}>
-                  {s.name}({s.share_id}){s.share_id === srcShareId ? ' — 当前' : ''}
-                </option>
-              ))}
-            </select>
+              移动(同共享秒完成)
+            </button>
+            <button
+              onClick={() => setMode('copy')}
+              className={`btn btn-sm flex-1 whitespace-nowrap ${mode === 'copy' ? 'btn-primary' : ''}`}
+            >
+              复制(保留源)
+            </button>
+          </div>
 
-            {/* 目标目录 */}
-            <label className="mb-1 block text-sm font-medium text-gray-700">目标目录</label>
-            <div className="mb-2 flex gap-2">
-              <input
-                value={dstDirInput}
-                onChange={(e) => { setDstDirInput(e.target.value); setDstDir(e.target.value.replace(/^\/+|\/+$/g, '')) }}
-                placeholder="留空 = 目标共享根目录; 或输入相对路径"
-                className="min-w-0 flex-1 rounded border px-3 py-1.5 text-sm"
-              />
-              <button
-                onClick={openBrowser}
-                disabled={!dstShareId}
-                className="shrink-0 whitespace-nowrap rounded border px-3 py-1.5 text-sm hover:bg-gray-100 disabled:opacity-50"
-              >
-                浏览…
-              </button>
-            </div>
+          {/* 目标共享 */}
+          <label className="mb-1 block text-sm font-medium">目标共享</label>
+          <select
+            value={dstShareId}
+            onChange={(e) => { setDstShareId(e.target.value); setDstDir(''); setDstDirInput(''); setBrowsePath('') }}
+            className="select select-bordered select-sm mb-3 w-full"
+          >
+            {shares.length === 0 && <option value="">(无可写共享)</option>}
+            {shares.map((s) => (
+              <option key={s.share_id} value={s.share_id}>
+                {s.name}({s.share_id}){s.share_id === srcShareId ? ' — 当前' : ''}
+              </option>
+            ))}
+          </select>
 
-            {/* 目录选择器 */}
-            {browsing && (
-              <div className="mb-3 rounded border bg-gray-50 p-2">
-                <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
-                  <button
-                    onClick={() => { setBrowsePath(''); loadBrowse(dstShareId, '') }}
-                    className="text-blue-600 hover:underline"
-                  >
-                    🏠 {shareName(dstShareId)} 根
-                  </button>
-                  {browsePath.split('/').filter(Boolean).map((c, i, arr) => (
-                    <span key={i} className="flex items-center gap-1">
-                      <span className="text-gray-400">/</span>
-                      <button
-                        onClick={() => { const np = arr.slice(0, i + 1).join('/'); setBrowsePath(np); loadBrowse(dstShareId, np) }}
-                        className="break-all text-blue-600 hover:underline"
-                      >
-                        {c}
-                      </button>
-                    </span>
-                  ))}
-                  {browsePath && (
-                    <button
-                      onClick={() => {
-                        const parts = browsePath.split('/').filter(Boolean)
-                        parts.pop()
-                        const np = parts.join('/')
-                        setBrowsePath(np)
-                        loadBrowse(dstShareId, np)
-                      }}
-                      className="ml-auto text-gray-500 hover:underline"
-                    >
-                      ← 上级
-                    </button>
-                  )}
-                </div>
-                {browseLoading && <div className="py-2 text-xs text-gray-500">加载中…</div>}
-                {browseError && <div className="py-2 text-xs text-red-600">{browseError}</div>}
-                {!browseLoading && !browseError && browseEntries.length === 0 && (
-                  <div className="py-2 text-xs text-gray-500">(无子目录)</div>
-                )}
-                <div className="max-h-40 space-y-1 overflow-y-auto">
-                  {browseEntries.map((e) => (
-                    <button
-                      key={e.name}
-                      onClick={() => enterDir(e.name)}
-                      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm hover:bg-blue-50"
-                    >
-                      <span className="shrink-0">📁</span>
-                      <span className="break-all">{e.name}</span>
-                    </button>
-                  ))}
-                </div>
-                <div className="mt-2 flex justify-end gap-2">
-                  <button onClick={() => setBrowsing(false)} className="rounded border px-3 py-1 text-xs hover:bg-gray-100">
-                    关闭
-                  </button>
-                  <button
-                    onClick={pickCurrent}
-                    className="rounded bg-blue-600 px-3 py-1 text-xs text-white hover:bg-blue-700"
-                  >
-                    选择当前目录{browsePath ? ` (${browsePath})` : ' (根)'}
-                  </button>
-                </div>
-              </div>
-            )}
+          {/* 目标目录 */}
+          <label className="mb-1 block text-sm font-medium">目标目录</label>
+          <div className="mb-2 flex gap-2">
+            <input
+              value={dstDirInput}
+              onChange={(e) => { setDstDirInput(e.target.value); setDstDir(e.target.value.replace(/^\/+|\/+$/g, '')) }}
+              placeholder="留空 = 目标共享根目录; 或输入相对路径"
+              className="input input-bordered input-sm min-w-0 flex-1"
+            />
+            <button
+              onClick={openBrowser}
+              disabled={!dstShareId}
+              className="btn btn-sm shrink-0 whitespace-nowrap"
+            >
+              浏览…
+            </button>
+          </div>
 
-            {selfNest && (
-              <div className="mb-2 rounded bg-orange-50 px-3 py-2 text-xs text-orange-700">
-                ⚠️ 目标目录不能是源目录本身或其子目录(会造成无限递归)。
-              </div>
-            )}
-            {mode === 'move' && dstShareId !== srcShareId && isDir && (
-              <div className="mb-2 rounded bg-yellow-50 px-3 py-2 text-xs text-yellow-700">
-                ⚠️ 跨共享移动目录 = 先完整复制到目标、校验后再删源; 删除失败会保留源并报错。
-              </div>
-            )}
-            {formError && (
-              <div className="mb-2 rounded bg-red-50 px-3 py-2 text-sm text-red-600">{formError}</div>
-            )}
-
-            <div className="flex justify-end gap-2">
-              <button onClick={onClose} className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100">
-                取消
-              </button>
-              <button
-                onClick={submit}
-                disabled={submitting || !dstShareId || selfNest || shares.length === 0}
-                className="rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                {submitting ? '提交中…' : mode === 'move' ? '移动' : '复制'}
-              </button>
-            </div>
-          </>
-        ) : (
-          /* ---- 异步任务进度 ---- */
-          <>
-            <h3 className="mb-3 text-lg font-bold">
-              {task?.state === 'running' && '⏳ 传输中'}
-              {task?.state === 'completed' && '✅ 完成'}
-              {task?.state === 'failed' && '❌ 失败'}
-            </h3>
-            {task && (
-              <>
-                <div className="mb-2 break-all text-sm text-gray-600">
-                  {task.src_share_id}:{task.src_path} → {task.dst_share_id}:{task.dst_path ? task.dst_path + '/' : ''}{task.name}
-                </div>
-                <div className="mb-1 flex items-center justify-between text-xs text-gray-500">
-                  <span>
-                    {task.bytes_total > 0
-                      ? `${(task.bytes_done / 1048576).toFixed(1)} / ${(task.bytes_total / 1048576).toFixed(1)} MB`
-                      : `${task.entries_done} / ${task.entries_total} 个文件`}
-                  </span>
-                  <span>{pct}%</span>
-                </div>
-                <div className="mb-3 h-2 w-full overflow-hidden rounded bg-gray-200">
-                  <div
-                    className={`h-full transition-all ${task.state === 'failed' ? 'bg-red-500' : task.state === 'completed' ? 'bg-green-500' : 'bg-blue-500'}`}
-                    style={{ width: `${task.state === 'completed' ? 100 : pct}%` }}
-                  />
-                </div>
-                {task.state === 'failed' && task.error && (
-                  <div className="mb-3 break-all rounded bg-red-50 px-3 py-2 text-sm text-red-600">{task.error}</div>
-                )}
-                {task.state === 'failed' && (
-                  <div className="mb-3 text-xs text-gray-500">
-                    失败时目标侧临时产物已自动清理, 源文件保持完整。
-                  </div>
-                )}
-              </>
-            )}
-            <div className="flex justify-end gap-2">
-              {task?.state === 'running' && (
+          {/* 目录选择器 */}
+          {browsing && (
+            <div className="mb-3 rounded border border-base-200 bg-base-200/50 p-2">
+              <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
                 <button
-                  onClick={() => { stopPolling(); setPhase('form'); setTask(null) }}
-                  className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100"
+                  onClick={() => { setBrowsePath(''); loadBrowse(dstShareId, '') }}
+                  className="whitespace-nowrap text-primary hover:underline"
                 >
-                  后台继续(关闭弹窗)
+                  🏠 {shareName(dstShareId)} 根
                 </button>
+                {browsePath.split('/').filter(Boolean).map((c, i, arr) => (
+                  <span key={i} className="flex items-center gap-1">
+                    <span className="opacity-40">/</span>
+                    <button
+                      onClick={() => { const np = arr.slice(0, i + 1).join('/'); setBrowsePath(np); loadBrowse(dstShareId, np) }}
+                      className="break-all text-primary hover:underline"
+                    >
+                      {c}
+                    </button>
+                  </span>
+                ))}
+                {browsePath && (
+                  <button
+                    onClick={() => {
+                      const parts = browsePath.split('/').filter(Boolean)
+                      parts.pop()
+                      const np = parts.join('/')
+                      setBrowsePath(np)
+                      loadBrowse(dstShareId, np)
+                    }}
+                    className="ml-auto whitespace-nowrap opacity-60 hover:underline"
+                  >
+                    ← 上级
+                  </button>
+                )}
+              </div>
+              {browseLoading && <div className="py-2 text-xs opacity-60">加载中…</div>}
+              {browseError && <div className="py-2 text-xs text-error break-all">{browseError}</div>}
+              {!browseLoading && !browseError && browseEntries.length === 0 && (
+                <div className="py-2 text-xs opacity-60">(无子目录)</div>
               )}
-              {task && task.state !== 'running' && (
-                <button onClick={onClose} className="rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700">
+              <div className="max-h-40 space-y-1 overflow-y-auto">
+                {browseEntries.map((e) => (
+                  <button
+                    key={e.name}
+                    onClick={() => enterDir(e.name)}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm hover:bg-base-200"
+                  >
+                    <Icon name="folder" className="h-4 w-4 shrink-0 text-primary" />
+                    <span className="break-all">{e.name}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 flex justify-end gap-2">
+                <button onClick={() => setBrowsing(false)} className="btn btn-xs whitespace-nowrap">
                   关闭
                 </button>
-              )}
+                <button
+                  onClick={pickCurrent}
+                  className="btn btn-primary btn-xs whitespace-nowrap"
+                >
+                  选择当前目录{browsePath ? ` (${browsePath})` : ' (根)'}
+                </button>
+              </div>
             </div>
-          </>
-        )}
-      </div>
-    </div>
+          )}
+
+          {selfNest && (
+            <div className="alert alert-warning mb-2 text-xs">
+              <span className="break-all">⚠️ 目标目录不能是源目录本身或其子目录(会造成无限递归)。</span>
+            </div>
+          )}
+          {mode === 'move' && dstShareId !== srcShareId && isDir && (
+            <div className="alert alert-warning mb-2 text-xs">
+              <span className="break-all">⚠️ 跨共享移动目录 = 先完整复制到目标、校验后再删源; 删除失败会保留源并报错。</span>
+            </div>
+          )}
+          {formError && (
+            <div className="alert alert-error mb-2 text-sm"><span className="break-all">{formError}</span></div>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <button onClick={onClose} className="btn btn-sm whitespace-nowrap">
+              取消
+            </button>
+            <button
+              onClick={submit}
+              disabled={submitting || !dstShareId || selfNest || shares.length === 0}
+              className="btn btn-primary btn-sm whitespace-nowrap"
+            >
+              {submitting ? '提交中…' : mode === 'move' ? '移动' : '复制'}
+            </button>
+          </div>
+        </>
+      ) : (
+        /* ---- 异步任务进度 ---- */
+        <>
+          {task && (
+            <>
+              <div className="mb-2 break-all text-sm opacity-60">
+                {task.src_share_id}:{task.src_path} → {task.dst_share_id}:{task.dst_path ? task.dst_path + '/' : ''}{task.name}
+              </div>
+              <div className="mb-1 flex items-center justify-between text-xs opacity-60">
+                <span>
+                  {task.bytes_total > 0
+                    ? `${(task.bytes_done / 1048576).toFixed(1)} / ${(task.bytes_total / 1048576).toFixed(1)} MB`
+                    : `${task.entries_done} / ${task.entries_total} 个文件`}
+                </span>
+                <span>{pct}%</span>
+              </div>
+              <progress
+                className={`progress progress-sm w-full ${task.state === 'failed' ? 'progress-error' : task.state === 'completed' ? 'progress-success' : 'progress-primary'}`}
+                value={task.state === 'completed' ? 100 : pct}
+                max={100}
+              />
+              {task.state === 'failed' && task.error && (
+                <div className="alert alert-error mt-3 text-sm"><span className="break-all">{task.error}</span></div>
+              )}
+              {task.state === 'failed' && (
+                <div className="mt-3 text-xs opacity-60">
+                  失败时目标侧临时产物已自动清理, 源文件保持完整。
+                </div>
+              )}
+            </>
+          )}
+          <div className="mt-4 flex justify-end gap-2">
+            {task?.state === 'running' && (
+              <button
+                onClick={() => { stopPolling(); setPhase('form'); setTask(null) }}
+                className="btn btn-sm whitespace-nowrap"
+              >
+                后台继续(关闭弹窗)
+              </button>
+            )}
+            {task && task.state !== 'running' && (
+              <button onClick={onClose} className="btn btn-primary btn-sm whitespace-nowrap">
+                关闭
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </Modal>
   )
 }
 
