@@ -13,7 +13,10 @@ export default function App() {
   if (loading) {
     return (
       <div className="flex h-screen items-center justify-center">
-        <div className="text-gray-500">加载中…</div>
+        <div className="flex items-center gap-2 opacity-60">
+          <span className="loading loading-spinner loading-sm"></span>
+          加载中…
+        </div>
       </div>
     )
   }

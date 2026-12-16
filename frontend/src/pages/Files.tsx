@@ -3,13 +3,44 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { api, FileEntry, DiskUsage } from '../lib/api'
 import AppHeader from '../components/AppHeader'
 import { ChunkUploader } from '../lib/upload'
-import CapacityBar, { formatBytes } from '../components/CapacityBar'
+import CapacityBar from '../components/CapacityBar'
+import { formatBytes } from '../lib/format'
+import Modal from '../components/Modal'
+import Icon from '../components/icons'
+import type { IconName } from '../components/icons'
 import PreviewModal, { PreviewTarget } from '../components/PreviewModal'
 import MoveCopyModal from '../components/MoveCopyModal'
 import { mediaKind, canPreview, buildM3U, downloadM3U, toAbsoluteUrl } from '../lib/media'
 
 type SortKey = 'name' | 'size' | 'mod_time'
 type SortDir = 'asc' | 'desc'
+
+// 文件类型图标(2026-12-16 换肤): 目录/视频/音频/图片/文本/其他。
+// 复用 media.ts 的后缀分类, 文本/图片/音视频各自图标, 其余归"其他"。
+function fileIcon(entry: FileEntry): IconName {
+  if (entry.is_dir) return 'folder'
+  const kind = mediaKind(entry.name)
+  switch (kind) {
+    case 'video': return 'video'
+    case 'audio': return 'audio'
+    case 'image': return 'image'
+    case 'text': return 'text'
+    default: return 'file'
+  }
+}
+
+// 图标着色(与操作语义一致): 目录主色, 视频紫, 音频青, 图片绿, 文本灰。
+function fileIconCls(entry: FileEntry): string {
+  if (entry.is_dir) return 'text-primary'
+  const kind = mediaKind(entry.name)
+  switch (kind) {
+    case 'video': return 'text-purple-500'
+    case 'audio': return 'text-cyan-500'
+    case 'image': return 'text-success'
+    case 'text': return 'opacity-60'
+    default: return 'opacity-60'
+  }
+}
 
 // 错误文案映射: 403/409/500 分别显示不同提示。
 // 修复(2026-12-09 问题二): 403/500 不再吞掉后端真实文本 — 真实共享
@@ -69,6 +100,17 @@ export default function FilesPage() {
   // ---- 多媒体预览/本地播放状态(2026-12-11 新增) ----
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
   const [localPlayErr, setLocalPlayErr] = useState('')
+
+  // ---- 轻量 Toast(2026-12-16 换肤): 只增强成功/失败反馈, 不替代现有
+  // 错误横幅(actionError/error)。6s 自动消失, 手动可点 ✕ 关闭。
+  const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
+  const toastTimer = useRef<number | null>(null)
+  const showToast = useCallback((kind: 'success' | 'error', text: string) => {
+    if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    setToast({ kind, text })
+    toastTimer.current = window.setTimeout(() => setToast(null), 6000)
+  }, [])
+  useEffect(() => () => { if (toastTimer.current) window.clearTimeout(toastTimer.current) }, [])
 
   // ---- 上传状态(阶段3) ----
   const [uploading, setUploading] = useState<{
@@ -255,15 +297,18 @@ export default function FilesPage() {
   }
 
   // ---- 写操作 ----
-  const runAction = async (fn: () => Promise<void>) => {
+  const runAction = async (fn: () => Promise<void>, okMsg?: string) => {
     setBusy(true)
     setActionError('')
     try {
       await fn()
+      if (okMsg) showToast('success', okMsg)
       refresh()
     } catch (e: unknown) {
       const err = e as { message?: string; status?: number }
-      setActionError(errorText(err.status ?? null, err.message || ''))
+      const msg = errorText(err.status ?? null, err.message || '')
+      setActionError(msg)
+      showToast('error', msg)
     } finally {
       setBusy(false)
     }
@@ -274,14 +319,14 @@ export default function FilesPage() {
       await api.mkdir(shareId!, joinPath(mkdirName.trim()), csrfToken)
       setShowMkdir(false)
       setMkdirName('')
-    })
+    }, `目录「${mkdirName.trim()}」已创建`)
 
   const doRename = (oldPath: string) =>
     runAction(async () => {
       await api.rename(shareId!, oldPath, joinPath(renameValue.trim()), csrfToken)
       setRenamingPath(null)
       setRenameValue('')
-    })
+    }, '重命名成功')
 
   const doDelete = () =>
     runAction(async () => {
@@ -289,16 +334,7 @@ export default function FilesPage() {
       await api.deleteFile(shareId!, cs.path, csrfToken, confirmRecursive)
       setConfirmState(null)
       setConfirmRecursive(false)
-    })
-
-  // review 修复(2026-12-16): 原实现单位表只到 GB 且无 NaN/0 防护 —
-  // 1TB 文件显示成 "1024.0 GB", size 异常时显示 "NaN GB"。
-  const formatSize = (bytes: number) => {
-    if (!Number.isFinite(bytes) || bytes <= 0) return '-'
-    const units = ['B', 'KB', 'MB', 'GB', 'TB']
-    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
-    return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + units[i]
-  }
+    }, '已移入回收站(保留 30 天)')
 
   const formatDate = (iso: string) => {
     const d = new Date(iso)
@@ -307,10 +343,10 @@ export default function FilesPage() {
 
   if (error && error.includes('access denied')) {
     return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
+      <div className="flex min-h-screen items-center justify-center bg-base-100">
         <div className="text-center">
-          <div className="text-red-600 text-lg mb-4">无权限访问此共享</div>
-          <button onClick={() => navigate('/shares')} className="text-blue-600 hover:underline">
+          <div className="mb-4 text-lg text-error">无权限访问此共享</div>
+          <button onClick={() => navigate('/shares')} className="btn btn-ghost btn-sm text-primary hover:underline">
             ← 返回共享列表
           </button>
         </div>
@@ -319,11 +355,11 @@ export default function FilesPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-50">
+    <div className="min-h-screen bg-base-100">
       <AppHeader
         title="文件浏览"
         back={
-          <button onClick={() => navigate('/shares')} className="shrink-0 whitespace-nowrap text-blue-600 hover:underline">
+          <button onClick={() => navigate('/shares')} className="btn btn-ghost btn-sm shrink-0 whitespace-nowrap text-primary hover:underline">
             ← 共享列表
           </button>
         }
@@ -332,21 +368,21 @@ export default function FilesPage() {
       <main className="mx-auto max-w-5xl p-4 md:p-6">
         {/* 容量条 */}
         {diskUsage && (
-          <div className="mb-4 rounded-lg bg-white p-4 shadow-sm">
+          <div className="card mb-4 border border-base-200 bg-base-100 p-4 shadow-sm">
             <CapacityBar usage={diskUsage} />
           </div>
         )}
         {/* 面包屑(移动端可换行) */}
         <nav className="mb-4 flex flex-wrap items-center text-sm">
-          <button onClick={() => setPath('')} className="whitespace-nowrap text-blue-600 hover:underline">
+          <button onClick={() => setPath('')} className="whitespace-nowrap text-primary hover:underline">
             根目录
           </button>
           {breadcrumbs.map((crumb, i) => (
             <span key={i} className="flex items-center">
-              <span className="mx-2 text-gray-400">/</span>
+              <span className="mx-2 opacity-40">/</span>
               <button
                 onClick={() => setPath(breadcrumbs.slice(0, i + 1).join('/'))}
-                className="break-all text-left text-blue-600 hover:underline"
+                className="break-all text-left text-primary hover:underline"
               >
                 {crumb}
               </button>
@@ -359,16 +395,17 @@ export default function FilesPage() {
         <div className="mb-4 flex flex-wrap items-center gap-2">
           <button
             onClick={() => { setShowMkdir(true); setActionError('') }}
-            className="shrink-0 whitespace-nowrap rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700"
+            className="btn btn-primary btn-sm shrink-0 gap-1 whitespace-nowrap"
           >
             + 新建目录
           </button>
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={!!uploading && uploading.state === 'uploading'}
-            className="shrink-0 whitespace-nowrap rounded bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700 disabled:opacity-50"
+            className="btn btn-success btn-sm shrink-0 gap-1 whitespace-nowrap"
           >
-            ⬆ 上传文件
+            <Icon name="download" className="h-3.5 w-3.5 rotate-180" />
+            上传文件
           </button>
           <input
             ref={fileInputRef}
@@ -381,19 +418,19 @@ export default function FilesPage() {
             }}
           />
           {actionError && !confirmState && (
-            <span className="rounded bg-red-50 px-3 py-1.5 text-sm text-red-600">{actionError}</span>
+            <span className="rounded bg-error/10 px-3 py-1.5 text-sm text-error break-all">{actionError}</span>
           )}
           {localPlayErr && (
-            <span className="rounded bg-red-50 px-3 py-1.5 text-sm text-red-600">{localPlayErr}</span>
+            <span className="rounded bg-error/10 px-3 py-1.5 text-sm text-error break-all">{localPlayErr}</span>
           )}
         </div>
         )}
 
         {/* 上传进度条(阶段3) */}
         {uploading && (
-          <div className="mb-4 rounded-lg bg-white p-3 shadow-sm">
+          <div className="card mb-4 border border-base-200 bg-base-100 p-3 shadow-sm">
             <div className="mb-1 flex items-center justify-between text-sm">
-              <span className="font-medium">
+              <span className="break-all font-medium">
                 {uploading.state === 'uploading' && '⬆ 上传中'}
                 {uploading.state === 'paused' && '⏸ 已暂停'}
                 {uploading.state === 'merging' && '🟡 服务器后台合并中'}
@@ -401,36 +438,35 @@ export default function FilesPage() {
                 {uploading.state === 'error' && '❌ 上传失败'}
                 ：{uploading.name}
               </span>
-              <span className="text-gray-500">
+              <span className="whitespace-nowrap opacity-60">
                 {uploading.sent}/{uploading.total} 片
                 {uploading.total > 0 && ` (${Math.round((uploading.sent / uploading.total) * 100)}%)`}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded bg-gray-200">
-              <div
-                className={`h-full transition-all ${
-                  uploading.state === 'error' ? 'bg-red-500'
-                    : uploading.state === 'done' ? 'bg-green-500'
-                    : uploading.state === 'merging' ? 'bg-yellow-400'
-                    : 'bg-blue-500'
-                }`}
-                style={{ width: `${uploading.total ? (uploading.sent / uploading.total) * 100 : 0}%` }}
-              />
-            </div>
+            <progress
+              className={`progress progress-sm w-full ${
+                uploading.state === 'error' ? 'progress-error'
+                  : uploading.state === 'done' ? 'progress-success'
+                  : uploading.state === 'merging' ? 'progress-warning'
+                  : 'progress-primary'
+              }`}
+              value={uploading.total ? (uploading.sent / uploading.total) * 100 : 0}
+              max={100}
+            />
             {uploading.state === 'merging' && (
-              <div className="mt-1 text-xs text-yellow-700">
+              <div className="mt-1 text-xs text-warning">
                 大文件正在服务器后台合并，请稍后刷新页面查看，请勿重复上传。
               </div>
             )}
-            {uploading.error && <div className="mt-1 text-xs text-red-600">{uploading.error}</div>}
+            {uploading.error && <div className="mt-1 break-all text-xs text-error">{uploading.error}</div>}
             <div className="mt-2 flex gap-2">
               {uploading.state === 'uploading' && (
-                <button onClick={pauseUpload} className="rounded border px-3 py-1 text-xs hover:bg-gray-100">
+                <button onClick={pauseUpload} className="btn btn-xs whitespace-nowrap">
                   ⏸ 暂停
                 </button>
               )}
               {(uploading.state === 'paused' || uploading.state === 'error') && (
-                <button onClick={resumeUpload} className="rounded border px-3 py-1 text-xs hover:bg-gray-100">
+                <button onClick={resumeUpload} className="btn btn-xs whitespace-nowrap">
                   ▶ 恢复(断点续传)
                 </button>
               )}
@@ -440,32 +476,37 @@ export default function FilesPage() {
 
         {/* 新建目录输入框(RBAC: canWrite 才允许打开) */}
         {showMkdir && canWrite && (
-          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg bg-white p-3 shadow-sm">
+          <div className="card mb-4 flex flex-wrap items-center gap-2 border border-base-200 bg-base-100 p-3 shadow-sm">
             <input
               autoFocus
               value={mkdirName}
               onChange={(e) => setMkdirName(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && mkdirName.trim() && doMkdir()}
               placeholder="目录名称"
-              className="flex-1 rounded border px-3 py-1.5 text-sm"
+              className="input input-bordered input-sm min-w-0 flex-1"
             />
             <button
               onClick={doMkdir}
               disabled={busy || !mkdirName.trim()}
-              className="rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-50"
+              className="btn btn-primary btn-sm whitespace-nowrap"
             >
               创建
             </button>
-            <button onClick={() => setShowMkdir(false)} className="rounded border px-3 py-1.5 text-sm hover:bg-gray-100">
+            <button onClick={() => setShowMkdir(false)} className="btn btn-sm whitespace-nowrap">
               取消
             </button>
           </div>
         )}
 
-        {loading && <div className="text-gray-500">加载中…</div>}
+        {loading && (
+          <div className="flex items-center gap-2 opacity-60">
+            <span className="loading loading-spinner loading-sm"></span>
+            加载中…
+          </div>
+        )}
         {error && !error.includes('access denied') && (
-          <div className="flex items-center justify-between rounded bg-red-50 px-4 py-3 text-red-600">
-            <span>{error}</span>
+          <div className="alert alert-error mb-4 text-sm">
+            <span className="break-all">{error}</span>
             {path && (
               <button
                 onClick={() => {
@@ -473,7 +514,7 @@ export default function FilesPage() {
                   parts.pop()
                   setPath(parts.join('/'))
                 }}
-                className="ml-4 shrink-0 text-blue-600 hover:underline"
+                className="btn btn-ghost btn-xs shrink-0"
               >
                 ← 返回上级
               </button>
@@ -482,34 +523,34 @@ export default function FilesPage() {
         )}
 
         {!loading && !error && (
-          <div className="overflow-x-auto rounded-lg bg-white shadow-sm">
-            <table className="w-full min-w-[560px]">
-              <thead className="bg-gray-50">
+          <div className="overflow-x-auto rounded-lg border border-base-200 bg-base-100 shadow-sm">
+            <table className="table w-full min-w-[560px]">
+              <thead>
                 <tr>
                   <th
-                    className="cursor-pointer px-4 py-3 text-left text-sm font-medium text-gray-700 hover:bg-gray-100"
+                    className="cursor-pointer whitespace-nowrap text-sm hover:bg-base-200"
                     onClick={() => toggleSort('name')}
                   >
                     名称 {sortKey === 'name' && (sortDir === 'asc' ? '↑' : '↓')}
                   </th>
                   <th
-                    className="cursor-pointer px-4 py-3 text-right text-sm font-medium text-gray-700 hover:bg-gray-100"
+                    className="cursor-pointer whitespace-nowrap text-right text-sm hover:bg-base-200"
                     onClick={() => toggleSort('size')}
                   >
                     大小 {sortKey === 'size' && (sortDir === 'asc' ? '↑' : '↓')}
                   </th>
                   <th
-                    className="cursor-pointer px-4 py-3 text-right text-sm font-medium text-gray-700 hover:bg-gray-100"
+                    className="cursor-pointer whitespace-nowrap text-right text-sm hover:bg-base-200"
                     onClick={() => toggleSort('mod_time')}
                   >
                     修改时间 {sortKey === 'mod_time' && (sortDir === 'asc' ? '↑' : '↓')}
                   </th>
-                  <th className="px-4 py-3 text-right text-sm font-medium text-gray-700">操作</th>
+                  <th className="whitespace-nowrap text-right text-sm">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y">
+              <tbody>
                 {path && (
-                  <tr className="hover:bg-gray-50">
+                  <tr className="hover:bg-base-200">
                     <td colSpan={4} className="px-4 py-3">
                       <button
                         onClick={() => {
@@ -517,7 +558,7 @@ export default function FilesPage() {
                           parts.pop()
                           setPath(parts.join('/'))
                         }}
-                        className="text-blue-600 hover:underline"
+                        className="btn btn-ghost btn-xs text-primary hover:underline"
                       >
                         ← 返回上级
                       </button>
@@ -526,7 +567,8 @@ export default function FilesPage() {
                 )}
                 {sortedEntries.length === 0 && (
                   <tr>
-                    <td colSpan={4} className="px-4 py-8 text-center text-gray-500">
+                    <td colSpan={4} className="px-4 py-8 text-center opacity-60">
+                      <Icon name="folder" className="mx-auto mb-2 h-8 w-8" />
                       空目录
                     </td>
                   </tr>
@@ -534,8 +576,8 @@ export default function FilesPage() {
                 {sortedEntries.map((entry) => {
                   const entryPath = joinPath(entry.name)
                   return (
-                    <tr key={entry.name} className="hover:bg-gray-50">
-                      <td className="px-4 py-3">
+                    <tr key={entry.name} className="hover:bg-base-200">
+                      <td className="py-2">
                         {renamingPath === entryPath ? (
                           <div className="flex flex-wrap items-center gap-2">
                             <input
@@ -546,18 +588,18 @@ export default function FilesPage() {
                                 if (e.key === 'Enter' && renameValue.trim()) doRename(entryPath)
                                 if (e.key === 'Escape') setRenamingPath(null)
                               }}
-                              className="rounded border px-2 py-1 text-sm"
+                              className="input input-bordered input-sm min-w-0 flex-1"
                             />
                             <button
                               onClick={() => doRename(entryPath)}
                               disabled={busy || !renameValue.trim()}
-                              className="rounded bg-blue-600 px-2 py-1 text-xs text-white disabled:opacity-50"
+                              className="btn btn-primary btn-xs whitespace-nowrap"
                             >
                               确定
                             </button>
                             <button
                               onClick={() => setRenamingPath(null)}
-                              className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100"
+                              className="btn btn-xs whitespace-nowrap"
                             >
                               取消
                             </button>
@@ -565,25 +607,25 @@ export default function FilesPage() {
                         ) : entry.is_dir ? (
                           <button
                             onClick={() => setPath(entryPath)}
-                            className="flex items-center gap-2 break-all text-left text-blue-600 hover:underline"
+                            className="flex items-center gap-2 break-all text-left text-primary hover:underline"
                           >
-                            <span className="shrink-0">📁</span>
+                            <Icon name="folder" className={`h-4 w-4 shrink-0 ${fileIconCls(entry)}`} />
                             <span>{entry.name}</span>
                           </button>
                         ) : (
                           <div className="flex items-center gap-2 break-all">
-                            <span className="shrink-0">📄</span>
+                            <Icon name={fileIcon(entry)} className={`h-4 w-4 shrink-0 ${fileIconCls(entry)}`} />
                             <span>{entry.name}</span>
                           </div>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right text-sm text-gray-600">
-                        {entry.is_dir ? '-' : formatSize(entry.size)}
+                      <td className="whitespace-nowrap py-2 text-right text-sm opacity-60">
+                        {entry.is_dir ? '-' : formatBytes(entry.size)}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right text-sm text-gray-600">
+                      <td className="whitespace-nowrap py-2 text-right text-sm opacity-60">
                         {formatDate(entry.mod_time)}
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="py-2 text-right">
                         <div className="flex flex-nowrap items-center justify-end gap-1">
                           {!entry.is_dir && (() => {
                             const kind = mediaKind(entry.name)
@@ -593,20 +635,22 @@ export default function FilesPage() {
                                 {kind && canPreview(kind, entry.size) && (
                                   <button
                                     onClick={() => handlePreview(entry, entryPath)}
-                                    className="whitespace-nowrap rounded border border-purple-300 px-2 py-1 text-xs text-purple-700 hover:bg-purple-50"
+                                    className="btn btn-xs gap-1 whitespace-nowrap border-purple-400 bg-transparent text-purple-500 hover:bg-purple-500/10"
                                     title={kind === 'text' ? '文本预览' : kind === 'image' ? '图片预览' : '网页内播放'}
                                   >
-                                    {kind === 'video' || kind === 'audio' ? '▶ 网页播放' : '预览'}
+                                    <Icon name="play" className="h-3 w-3" />
+                                    {kind === 'video' || kind === 'audio' ? '网页播放' : '预览'}
                                   </button>
                                 )}
                                 {/* 本地播放: 视频/音频才给(生成 M3U 直链) */}
                                 {(kind === 'video' || kind === 'audio') && (
                                   <button
                                     onClick={() => handleLocalPlay(entry, entryPath)}
-                                    className="whitespace-nowrap rounded border border-green-300 px-2 py-1 text-xs text-green-700 hover:bg-green-50"
+                                    className="btn btn-xs gap-1 whitespace-nowrap border-success bg-transparent text-success hover:bg-success/10"
                                     title="生成 M3U 直链, 交给本地播放器(PotPlayer/VLC)播放"
                                   >
-                                    ⬇ 本地播放
+                                    <Icon name="download" className="h-3 w-3" />
+                                    本地播放
                                   </button>
                                 )}
                               </>
@@ -615,8 +659,9 @@ export default function FilesPage() {
                           {!entry.is_dir && (
                             <button
                               onClick={() => handleDownload(entryPath)}
-                              className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100"
+                              className="btn btn-xs gap-1 whitespace-nowrap"
                             >
+                              <Icon name="download" className="h-3 w-3" />
                               下载
                             </button>
                           )}
@@ -624,7 +669,7 @@ export default function FilesPage() {
                           {canWrite && (
                             <button
                               onClick={() => { setRenamingPath(entryPath); setRenameValue(entry.name) }}
-                              className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100"
+                              className="btn btn-xs whitespace-nowrap"
                             >
                               重命名
                             </button>
@@ -639,7 +684,7 @@ export default function FilesPage() {
                                 setConfirmRecursive(false)
                                 setActionError('')
                               }}
-                              className="whitespace-nowrap rounded border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50"
+                              className="btn btn-xs whitespace-nowrap border-error bg-transparent text-error hover:bg-error/10"
                             >
                               删除
                             </button>
@@ -651,7 +696,7 @@ export default function FilesPage() {
                                 setTransferTarget({ name: entry.name, path: entryPath, isDir: entry.is_dir })
                                 setActionError('')
                               }}
-                              className="whitespace-nowrap rounded border border-indigo-300 px-2 py-1 text-xs text-indigo-700 hover:bg-indigo-50"
+                              className="btn btn-xs whitespace-nowrap"
                               title="移动或复制到其他目录/共享"
                             >
                               移动/复制
@@ -686,49 +731,57 @@ export default function FilesPage() {
         />
       )}
 
-      {/* 删除二次确认弹窗 */}
+      {/* 删除二次确认弹窗(2026-12-16 迁统一 Modal: 按钮+遮罩+ESC 三退路) */}
       {confirmState && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40 p-4">
-          <div className="w-full max-w-sm rounded-lg bg-white p-6 shadow-xl">
-            <h3 className="mb-2 text-lg font-bold">确认删除</h3>
-            <p className="mb-4 text-sm text-gray-600">
-              确定要删除 <span className="break-all font-mono font-medium">{confirmState.path}</span> 吗？
-              <span className="mt-1 block text-xs text-gray-500">将移入回收站（保留 30 天，可在回收站页面恢复）。</span>
-              {confirmState.kind === 'delete-dir' && !confirmRecursive && (
-                <span className="mt-1 block text-xs text-gray-500">目录必须为空才能删除；非空目录请勾选递归删除。</span>
-              )}
-              {confirmState.kind === 'delete-dir' && confirmRecursive && (
-                <span className="mt-1 block text-xs text-orange-600">⚠️ 递归删除将连同目录下所有内容一起移入回收站。</span>
-              )}
-            </p>
-            {confirmState.kind === 'delete-dir' && (
-              <label className="mb-4 flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={confirmRecursive}
-                  onChange={(e) => setConfirmRecursive(e.target.checked)}
-                />
-                递归删除(目录非空时也删除)
-              </label>
+        <Modal title="确认删除" onClose={() => setConfirmState(null)} size="sm">
+          <p className="mb-4 text-sm opacity-70">
+            确定要删除 <span className="break-all font-mono font-medium">{confirmState.path}</span> 吗？
+            <span className="mt-1 block text-xs opacity-60">将移入回收站（保留 30 天，可在回收站页面恢复）。</span>
+            {confirmState.kind === 'delete-dir' && !confirmRecursive && (
+              <span className="mt-1 block text-xs opacity-60">目录必须为空才能删除；非空目录请勾选递归删除。</span>
             )}
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setConfirmState(null)}
-                className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100"
-              >
-                取消
-              </button>
-              <button
-                onClick={doDelete}
-                disabled={busy}
-                className="rounded bg-red-600 px-4 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50"
-              >
-                {busy ? '移入回收站…' : '确认删除'}
-              </button>
-            </div>
-            {actionError && (
-              <div className="mt-3 rounded bg-red-50 px-3 py-2 text-sm text-red-600">{actionError}</div>
+            {confirmState.kind === 'delete-dir' && confirmRecursive && (
+              <span className="mt-1 block text-xs text-warning">⚠️ 递归删除将连同目录下所有内容一起移入回收站。</span>
             )}
+          </p>
+          {confirmState.kind === 'delete-dir' && (
+            <label className="mb-4 flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="checkbox checkbox-sm"
+                checked={confirmRecursive}
+                onChange={(e) => setConfirmRecursive(e.target.checked)}
+              />
+              递归删除(目录非空时也删除)
+            </label>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              onClick={() => setConfirmState(null)}
+              className="btn btn-sm whitespace-nowrap"
+            >
+              取消
+            </button>
+            <button
+              onClick={doDelete}
+              disabled={busy}
+              className="btn btn-error btn-sm whitespace-nowrap"
+            >
+              {busy ? '移入回收站…' : '确认删除'}
+            </button>
+          </div>
+          {actionError && (
+            <div className="alert alert-error mt-3 text-sm"><span className="break-all">{actionError}</span></div>
+          )}
+        </Modal>
+      )}
+
+      {/* 轻量 Toast(2026-12-16 换肤): 成功/失败即时反馈, 不替代错误横幅 */}
+      {toast && (
+        <div className="toast toast-top toast-end z-[60] p-4">
+          <div className={`alert ${toast.kind === 'success' ? 'alert-success' : 'alert-error'} max-w-xs text-sm shadow-lg`}>
+            <span className="break-all">{toast.text}</span>
+            <button onClick={() => setToast(null)} className="btn btn-ghost btn-xs shrink-0" aria-label="关闭提示">✕</button>
           </div>
         </div>
       )}

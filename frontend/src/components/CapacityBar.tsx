@@ -1,12 +1,9 @@
 import { DiskUsage } from '../lib/api'
+import { formatBytes } from '../lib/format'
 
-// 容量格式化: B/KB/MB/GB/TB, 1 位小数
-export function formatBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
-  return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + units[i]
-}
+// CapacityBar — 共享容量进度条(2026-12-16 换肤): 复用 lib/format 的
+// formatBytes(FE-DUP1 统一), 阈值色 <70 绿 / <90 黄 / >=90 红, 条体渐变。
+export { formatBytes }
 
 interface Props {
   usage?: DiskUsage
@@ -20,16 +17,17 @@ export default function CapacityBar({ usage, compact }: Props) {
   // 进度条不再超 100%, 百分比不再显示 (105%) 这类越界值。
   const rawPct = (usage.used_bytes / usage.total_bytes) * 100
   const pct = Math.min(100, Math.max(0, Math.round(rawPct)))
-  const color = pct >= 90 ? 'bg-red-500' : pct >= 70 ? 'bg-yellow-500' : 'bg-green-500'
-  const textColor = pct >= 90 ? 'text-red-600' : pct >= 70 ? 'text-yellow-600' : 'text-gray-500'
+  // 阈值色(daisyUI 语义色): >=90 红 / >=70 琥珀 / 其余 翠绿
+  const color = pct >= 90 ? 'bg-error' : pct >= 70 ? 'bg-warning' : 'bg-success'
+  const textColor = pct >= 90 ? 'text-error' : pct >= 70 ? 'text-warning' : 'opacity-60'
 
   if (compact) {
     return (
       <div className="flex items-center gap-2" title={`总 ${formatBytes(usage.total_bytes)} / 已用 ${formatBytes(usage.used_bytes)} / 剩余 ${formatBytes(usage.free_bytes)}`}>
-        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-gray-200">
+        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-base-200">
           <div className={`h-full ${color}`} style={{ width: `${pct}%` }} />
         </div>
-        <span className={`text-xs ${textColor}`}>剩 {formatBytes(usage.free_bytes)}</span>
+        <span className={`whitespace-nowrap text-xs ${textColor}`}>剩 {formatBytes(usage.free_bytes)}</span>
       </div>
     )
   }
@@ -42,8 +40,8 @@ export default function CapacityBar({ usage, compact }: Props) {
         </span>
         <span className={`whitespace-nowrap ${textColor}`}>剩余 {formatBytes(usage.free_bytes)}</span>
       </div>
-      <div className="h-2 w-full overflow-hidden rounded-full bg-gray-200">
-        <div className={`h-full ${color}`} style={{ width: `${pct}%` }} />
+      <div className="h-2 w-full overflow-hidden rounded-full bg-base-200">
+        <div className={`h-full rounded-full ${color}`} style={{ width: `${pct}%` }} />
       </div>
     </div>
   )

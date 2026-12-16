@@ -1,9 +1,12 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth, roleLabel } from '../lib/auth'
+import ThemeMenu from './ThemeMenu'
+import Icon from './icons'
 
-// AppHeader — 全站共用响应式顶栏(2026-12-16 移动端改造)。
-// 桌面端(md+)保持原横向布局; 手机端(<md)折叠为汉堡菜单抽屉。
+// AppHeader — 全站共用响应式顶栏(2026-12-16 移动端改造 + 换肤轮图标化)。
+// 桌面端(md+)保持原横向布局, 入口图标化(文字保留在 title/无障碍标签);
+// 手机端(<md)折叠为汉堡抽屉, 条目横排且点击关闭 — md 断点逻辑不变。
 // 所有按钮/链接强制 whitespace-nowrap, 杜绝单字竖排。
 interface Props {
   title: string
@@ -21,12 +24,12 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
 
   const close = () => setOpen(false)
 
-  // 抽屉内的通用条目样式
+  // 抽屉内的通用条目样式(图标+文字横排)
   const itemCls =
-    'block w-full whitespace-nowrap rounded px-3 py-2 text-left text-sm text-gray-700 hover:bg-gray-100'
+    'flex w-full items-center gap-2 whitespace-nowrap rounded px-3 py-2 text-left text-sm hover:bg-base-200'
 
   return (
-    <header className="border-b bg-white">
+    <header className="border-b border-base-200 bg-base-100">
       <div className="flex items-center justify-between gap-2 px-4 py-3 md:px-6 md:py-4">
         {/* 左: 返回按钮 + 标题 + 附加元素 */}
         <div className="flex min-w-0 items-center gap-2 md:gap-4">
@@ -35,96 +38,102 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
           {left && <div className="flex min-w-0 flex-wrap items-center gap-2 md:gap-4">{left}</div>}
         </div>
 
-        {/* 右(桌面端): 原有横向入口 */}
-        <div className="hidden items-center gap-4 md:flex">
-          <Link to="/trash" className="whitespace-nowrap text-sm text-blue-600 hover:underline">
-            回收站
+        {/* 右(桌面端): 图标化入口 */}
+        <div className="hidden items-center gap-2 md:flex">
+          <Link to="/trash" className="btn btn-ghost btn-sm gap-1" title="回收站">
+            <Icon name="trash" className="h-4 w-4" />
+            <span className="whitespace-nowrap text-sm">回收站</span>
           </Link>
           {user?.is_admin && (
-            <Link to="/admin" className="whitespace-nowrap text-sm text-blue-600 hover:underline">
-              管理后台
+            <Link to="/admin" className="btn btn-ghost btn-sm gap-1" title="管理后台">
+              <Icon name="shield" className="h-4 w-4" />
+              <span className="whitespace-nowrap text-sm">管理后台</span>
             </Link>
           )}
           {user?.is_admin && (
-            <Link to="/audit" className="whitespace-nowrap text-sm text-blue-600 hover:underline">
-              审计日志
+            <Link to="/audit" className="btn btn-ghost btn-sm gap-1" title="审计日志">
+              <Icon name="clipboard" className="h-4 w-4" />
+              <span className="whitespace-nowrap text-sm">审计日志</span>
             </Link>
           )}
           {user?.ip && (
             <span
-              className="whitespace-nowrap rounded bg-gray-100 px-2 py-1 text-xs text-gray-600"
+              className="badge badge-outline badge-sm whitespace-nowrap"
               title="你的访问 IP(登录时记录)"
             >
               IP {user.ip}
             </span>
           )}
-          <span className="whitespace-nowrap text-sm text-gray-700">
+          <span className="whitespace-nowrap text-sm">
             {user?.username}
-            <span
-              className="ml-1 rounded bg-indigo-100 px-1.5 py-0.5 text-xs text-indigo-700"
-              title="当前角色"
-            >
+            <span className="badge badge-primary badge-sm ml-1 whitespace-nowrap" title="当前角色">
               {roleLabel(user ?? null)}
             </span>
           </span>
+          <ThemeMenu />
           {onChangePwd && (
             <button
               onClick={onChangePwd}
-              className="whitespace-nowrap rounded border px-3 py-1 text-sm hover:bg-gray-100"
+              className="btn btn-ghost btn-sm gap-1"
               title="修改密码"
             >
-              改密
+              <Icon name="key" className="h-4 w-4" />
+              <span className="whitespace-nowrap">改密</span>
             </button>
           )}
-          <button
-            onClick={logout}
-            className="whitespace-nowrap rounded border px-3 py-1 text-sm hover:bg-gray-100"
-          >
-            退出
+          <button onClick={logout} className="btn btn-ghost btn-sm gap-1" title="退出登录">
+            <Icon name="logout" className="h-4 w-4" />
+            <span className="whitespace-nowrap">退出</span>
           </button>
         </div>
 
-        {/* 右(手机端): 汉堡按钮 */}
-        <button
-          onClick={() => setOpen(!open)}
-          className="whitespace-nowrap rounded border px-3 py-1.5 text-sm hover:bg-gray-100 md:hidden"
-          aria-label="菜单"
-          aria-expanded={open}
-        >
-          ☰ 菜单
-        </button>
+        {/* 右(手机端): 主题切换 + 汉堡按钮 */}
+        <div className="flex shrink-0 items-center gap-1 md:hidden">
+          <ThemeMenu />
+          <button
+            onClick={() => setOpen(!open)}
+            className="btn btn-ghost btn-sm gap-1 whitespace-nowrap"
+            aria-label="菜单"
+            aria-expanded={open}
+          >
+            <Icon name="menu" className="h-4 w-4" />
+            菜单
+          </button>
+        </div>
       </div>
 
-      {/* 手机端抽屉 */}
+      {/* 手机端抽屉(条目横排, 点击即关) */}
       {open && (
-        <div className="border-t bg-white px-4 py-3 md:hidden">
+        <div className="border-t border-base-200 bg-base-100 px-4 py-3 md:hidden">
           <nav className="flex flex-col gap-1">
             <Link to="/shares" onClick={close} className={itemCls}>
+              <Icon name="server" className="h-4 w-4 shrink-0" />
               共享列表
             </Link>
             <Link to="/trash" onClick={close} className={itemCls}>
+              <Icon name="trash" className="h-4 w-4 shrink-0" />
               回收站
             </Link>
             {user?.is_admin && (
               <Link to="/admin" onClick={close} className={itemCls}>
+                <Icon name="shield" className="h-4 w-4 shrink-0" />
                 管理后台
               </Link>
             )}
             {user?.is_admin && (
               <Link to="/audit" onClick={close} className={itemCls}>
+                <Icon name="clipboard" className="h-4 w-4 shrink-0" />
                 审计日志
               </Link>
             )}
             {user?.ip && (
-              <div className="whitespace-nowrap px-3 py-1 text-xs text-gray-500" title="你的访问 IP(登录时记录)">
+              <div className="whitespace-nowrap px-3 py-1 text-xs opacity-60" title="你的访问 IP(登录时记录)">
                 IP {user.ip}
               </div>
             )}
-            <div className="whitespace-nowrap px-3 py-1 text-sm text-gray-700">
+            <div className="whitespace-nowrap px-3 py-1 text-sm">
               {user?.username}
-              <span className="ml-1 rounded bg-indigo-100 px-1.5 py-0.5 text-xs text-indigo-700">
-                {roleLabel(user ?? null)}
-              </span>
+              <span className="badge badge-primary badge-sm ml-1">{roleLabel(user ?? null)}</span>
             </div>
             {onChangePwd && (
               <button
@@ -134,10 +143,12 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
                 }}
                 className={itemCls}
               >
+                <Icon name="key" className="h-4 w-4 shrink-0" />
                 改密
               </button>
             )}
             <button onClick={logout} className={itemCls}>
+              <Icon name="logout" className="h-4 w-4 shrink-0" />
               退出
             </button>
           </nav>

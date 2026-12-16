@@ -2,29 +2,30 @@ import { useEffect, useState, FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { api, RoleView, UserView, ShareView } from '../lib/api'
 import AppHeader from '../components/AppHeader'
+import Modal from '../components/Modal'
 
-// AdminPage — 管理后台(2026-12-11 RBAC)。仅 admin 角色可见(App.tsx 路由守卫
-// + 后端 requireAdmin 双重强制; 这里隐藏入口只是 UX)。
-// Tabs: 用户管理 / 角色管理。
+// AdminPage — 管理后台(2026-12-11 RBAC; 2026-12-16 换肤)。仅 admin 角色可见
+// (App.tsx 路由守卫 + 后端 requireAdmin 双重强制; 这里隐藏入口只是 UX)。
+// Tabs: 用户管理 / 角色管理。弹窗统一走 components/Modal(三退路)。
 export default function AdminPage() {
   const [tab, setTab] = useState<'users' | 'roles'>('users')
 
   return (
-    <div className="min-h-screen bg-gray-50">
+    <div className="min-h-screen bg-base-100">
       <AppHeader
         title="管理后台"
-        back={<Link to="/shares" className="shrink-0 whitespace-nowrap text-sm text-blue-600 hover:underline">← 返回共享列表</Link>}
+        back={<Link to="/shares" className="btn btn-ghost btn-sm shrink-0 whitespace-nowrap text-primary hover:underline">← 返回共享列表</Link>}
         left={
           <nav className="flex gap-1">
             <button
               onClick={() => setTab('users')}
-              className={`whitespace-nowrap rounded px-3 py-1.5 text-sm ${tab === 'users' ? 'bg-blue-600 text-white' : 'hover:bg-gray-100'}`}
+              className={`btn btn-sm whitespace-nowrap ${tab === 'users' ? 'btn-primary' : 'btn-ghost'}`}
             >
               用户管理
             </button>
             <button
               onClick={() => setTab('roles')}
-              className={`whitespace-nowrap rounded px-3 py-1.5 text-sm ${tab === 'roles' ? 'bg-blue-600 text-white' : 'hover:bg-gray-100'}`}
+              className={`btn btn-sm whitespace-nowrap ${tab === 'roles' ? 'btn-primary' : 'btn-ghost'}`}
             >
               角色管理
             </button>
@@ -79,52 +80,57 @@ function UsersTab() {
 
   return (
     <div>
-      {error && <div className="mb-4 rounded bg-red-50 px-4 py-3 text-red-600">{error}</div>}
+      {error && <div className="alert alert-error mb-4 text-sm"><span className="break-all">{error}</span></div>}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">用户列表</h2>
-        <button onClick={() => setShowCreate(true)} className="shrink-0 whitespace-nowrap rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
+        <button onClick={() => setShowCreate(true)} className="btn btn-primary btn-sm shrink-0 whitespace-nowrap">
           + 新建用户
         </button>
       </div>
 
-      {loading && <div className="text-gray-500">加载中…</div>}
+      {loading && (
+        <div className="flex items-center gap-2 opacity-60">
+          <span className="loading loading-spinner loading-sm"></span>
+          加载中…
+        </div>
+      )}
       {!loading && (
-        <div className="overflow-x-auto rounded-lg bg-white shadow-sm">
-          <table className="w-full min-w-[640px]">
-            <thead className="bg-gray-50">
+        <div className="overflow-x-auto rounded-lg border border-base-200 bg-base-100 shadow-sm">
+          <table className="table w-full min-w-[640px]">
+            <thead>
               <tr>
-                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">用户名</th>
-                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">显示名</th>
-                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">角色</th>
-                <th className="whitespace-nowrap px-4 py-3 text-left text-sm font-medium text-gray-700">状态</th>
-                <th className="whitespace-nowrap px-4 py-3 text-right text-sm font-medium text-gray-700">操作</th>
+                <th className="whitespace-nowrap text-sm">用户名</th>
+                <th className="whitespace-nowrap text-sm">显示名</th>
+                <th className="whitespace-nowrap text-sm">角色</th>
+                <th className="whitespace-nowrap text-sm">状态</th>
+                <th className="whitespace-nowrap text-right text-sm">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y">
+            <tbody>
               {users.map((u) => (
-                <tr key={u.id} className="hover:bg-gray-50">
-                  <td className="px-4 py-3 font-mono text-sm">{u.username}</td>
-                  <td className="px-4 py-3 text-sm text-gray-600">{u.display_name || '-'}</td>
-                  <td className="px-4 py-3">
+                <tr key={u.id} className="hover:bg-base-200">
+                  <td className="py-2 font-mono text-sm">{u.username}</td>
+                  <td className="py-2 text-sm opacity-60">{u.display_name || '-'}</td>
+                  <td className="py-2">
                     <div className="flex flex-wrap gap-1">
-                      {u.roles.length === 0 && <span className="text-xs text-gray-400">无角色</span>}
+                      {u.roles.length === 0 && <span className="text-xs opacity-40">无角色</span>}
                       {u.roles.map((rn, i) => (
-                        <span key={i} className="rounded bg-indigo-100 px-2 py-0.5 text-xs text-indigo-700">{rn}</span>
+                        <span key={i} className="badge badge-primary badge-outline badge-sm whitespace-nowrap">{rn}</span>
                       ))}
                     </div>
                   </td>
-                  <td className="px-4 py-3">
-                    <span className={`rounded px-2 py-0.5 text-xs ${u.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600'}`}>
+                  <td className="py-2">
+                    <span className={`badge badge-sm whitespace-nowrap ${u.status === 'active' ? 'badge-success badge-outline' : 'badge-ghost'}`}>
                       {u.status === 'active' ? '启用' : '禁用'}
                     </span>
                     {u.must_change_password ? (
-                      <span className="ml-1 rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-700" title="首次登录需强制改密">待改密</span>
+                      <span className="badge badge-warning badge-outline badge-sm ml-1 whitespace-nowrap" title="首次登录需强制改密">待改密</span>
                     ) : null}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right">
+                  <td className="whitespace-nowrap py-2 text-right">
                     <div className="flex flex-nowrap justify-end gap-1">
-                      <button onClick={() => setRoleTarget(u)} className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100">分配角色</button>
-                      <button onClick={() => setResetTarget(u)} className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100">重置密码</button>
+                      <button onClick={() => setRoleTarget(u)} className="btn btn-xs whitespace-nowrap">分配角色</button>
+                      <button onClick={() => setResetTarget(u)} className="btn btn-xs whitespace-nowrap">重置密码</button>
                     </div>
                   </td>
                 </tr>
@@ -171,7 +177,7 @@ function CreateUserModal({ roles, onClose, onDone }: { roles: RoleView[]; onClos
   }
 
   return (
-    <Modal title="新建用户" onClose={onClose}>
+    <Modal title="新建用户" onClose={onClose} size="md">
       <form onSubmit={submit} className="space-y-3">
         <Field label="用户名" value={username} onChange={setUsername} required />
         <Field label="显示名(可选)" value={displayName} onChange={setDisplayName} />
@@ -180,9 +186,10 @@ function CreateUserModal({ roles, onClose, onDone }: { roles: RoleView[]; onClos
           <label className="mb-1 block text-sm font-medium">分配角色</label>
           <div className="flex flex-wrap gap-2">
             {roles.map((r) => (
-              <label key={r.id} className="flex items-center gap-1 rounded border px-2 py-1 text-sm">
+              <label key={r.id} className="flex items-center gap-1 rounded border border-base-200 px-2 py-1 text-sm">
                 <input
                   type="checkbox"
+                  className="checkbox checkbox-sm"
                   checked={roleIds.includes(r.id)}
                   onChange={(e) => setRoleIds(e.target.checked ? [...roleIds, r.id] : roleIds.filter((x) => x !== r.id))}
                 />
@@ -191,10 +198,10 @@ function CreateUserModal({ roles, onClose, onDone }: { roles: RoleView[]; onClos
             ))}
           </div>
         </div>
-        {error && <div className="rounded bg-red-50 px-3 py-2 text-sm text-red-600">{error}</div>}
+        {error && <div className="alert alert-error text-sm"><span className="break-all">{error}</span></div>}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100">取消</button>
-          <button type="submit" disabled={busy} className="rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-50">
+          <button type="button" onClick={onClose} className="btn btn-sm whitespace-nowrap">取消</button>
+          <button type="submit" disabled={busy} className="btn btn-primary btn-sm whitespace-nowrap">
             {busy ? '创建中…' : '创建'}
           </button>
         </div>
@@ -222,14 +229,14 @@ function ResetPasswordModal({ target, onClose, onDone }: { target: UserView; onC
   }
 
   return (
-    <Modal title={`重置密码 — ${target.username}`} onClose={onClose}>
+    <Modal title={`重置密码 — ${target.username}`} onClose={onClose} size="sm">
       <form onSubmit={submit} className="space-y-3">
-        <p className="text-sm text-gray-600">重置后该用户全部会话将被踢下线, 且"待改密"标记清除。</p>
+        <p className="text-sm opacity-60">重置后该用户全部会话将被踢下线, 且"待改密"标记清除。</p>
         <Field label="新密码(至少 8 位)" value={password} onChange={setPassword} type="password" required />
-        {error && <div className="rounded bg-red-50 px-3 py-2 text-sm text-red-600">{error}</div>}
+        {error && <div className="alert alert-error text-sm"><span className="break-all">{error}</span></div>}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100">取消</button>
-          <button type="submit" disabled={busy} className="rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-50">
+          <button type="button" onClick={onClose} className="btn btn-sm whitespace-nowrap">取消</button>
+          <button type="submit" disabled={busy} className="btn btn-primary btn-sm whitespace-nowrap">
             {busy ? '提交中…' : '确认重置'}
           </button>
         </div>
@@ -250,22 +257,22 @@ function RoleAssignModal({
   // 当前用户已有角色(按显示名匹配回 role id)
   const currentRoleIds = roles.filter((r) => target.roles.includes(r.display_name || r.name)).map((r) => r.id)
   return (
-    <Modal title={`分配角色 — ${target.username}`} onClose={onClose}>
+    <Modal title={`分配角色 — ${target.username}`} onClose={onClose} size="md">
       <div className="space-y-2">
         {roles.map((r) => {
           const has = currentRoleIds.includes(r.id)
           return (
-            <div key={r.id} className="flex items-center justify-between rounded border px-3 py-2">
-              <div>
-                <span className="text-sm font-medium">{r.display_name || r.name}</span>
-                <span className="ml-2 text-xs text-gray-500">{r.name}{r.is_builtin ? ' · 内置' : ''}</span>
+            <div key={r.id} className="flex items-center justify-between gap-2 rounded border border-base-200 px-3 py-2">
+              <div className="min-w-0">
+                <span className="break-all text-sm font-medium">{r.display_name || r.name}</span>
+                <span className="ml-2 text-xs opacity-50">{r.name}{r.is_builtin ? ' · 内置' : ''}</span>
               </div>
               {has ? (
-                <button onClick={() => onUnassign(target.id, r.id)} className="rounded border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50">
+                <button onClick={() => onUnassign(target.id, r.id)} className="btn btn-xs shrink-0 whitespace-nowrap border-error bg-transparent text-error hover:bg-error/10">
                   移除
                 </button>
               ) : (
-                <button onClick={() => onAssign(target.id, r.id)} className="rounded bg-blue-600 px-2 py-1 text-xs text-white hover:bg-blue-700">
+                <button onClick={() => onAssign(target.id, r.id)} className="btn btn-primary btn-xs shrink-0 whitespace-nowrap">
                   添加
                 </button>
               )}
@@ -274,7 +281,7 @@ function RoleAssignModal({
         })}
       </div>
       <div className="mt-4 flex justify-end">
-        <button onClick={onClose} className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100">关闭</button>
+        <button onClick={onClose} className="btn btn-sm whitespace-nowrap">关闭</button>
       </div>
     </Modal>
   )
@@ -310,41 +317,46 @@ function RolesTab() {
 
   return (
     <div>
-      {error && <div className="mb-4 rounded bg-red-50 px-4 py-3 text-red-600">{error}</div>}
+      {error && <div className="alert alert-error mb-4 text-sm"><span className="break-all">{error}</span></div>}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">角色列表</h2>
-        <button onClick={() => setShowCreate(true)} className="shrink-0 whitespace-nowrap rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
+        <button onClick={() => setShowCreate(true)} className="btn btn-primary btn-sm shrink-0 whitespace-nowrap">
           + 新建角色
         </button>
       </div>
 
-      {loading && <div className="text-gray-500">加载中…</div>}
+      {loading && (
+        <div className="flex items-center gap-2 opacity-60">
+          <span className="loading loading-spinner loading-sm"></span>
+          加载中…
+        </div>
+      )}
       {!loading && (
         <div className="space-y-3">
           {roles.map((r) => (
-            <div key={r.id} className="rounded-lg bg-white p-4 shadow-sm">
+            <div key={r.id} className="card border border-base-200 bg-base-100 p-4 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="break-all font-medium">{r.display_name || r.name}</span>
-                    <span className="whitespace-nowrap rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">{r.name}</span>
+                    <span className="badge badge-ghost badge-sm whitespace-nowrap">{r.name}</span>
                     {r.is_builtin && (
-                      <span className="whitespace-nowrap rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-700" title="内置保留角色: 不可删除/改名/降级">内置</span>
+                      <span className="badge badge-warning badge-outline badge-sm whitespace-nowrap" title="内置保留角色: 不可删除/改名/降级">内置</span>
                     )}
                   </div>
-                  {r.description && <div className="mt-1 break-all text-sm text-gray-500">{r.description}</div>}
+                  {r.description && <div className="mt-1 break-all text-sm opacity-60">{r.description}</div>}
                 </div>
                 <div className="flex shrink-0 gap-1">
-                  <button onClick={() => setEditTarget(r)} className="whitespace-nowrap rounded border px-2 py-1 text-xs hover:bg-gray-100">授权共享盘</button>
+                  <button onClick={() => setEditTarget(r)} className="btn btn-xs whitespace-nowrap">授权共享盘</button>
                   {!r.is_builtin && (
-                    <button onClick={() => doDelete(r)} className="whitespace-nowrap rounded border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50">删除</button>
+                    <button onClick={() => doDelete(r)} className="btn btn-xs whitespace-nowrap border-error bg-transparent text-error hover:bg-error/10">删除</button>
                   )}
                 </div>
               </div>
               {r.shares.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1">
                   {r.shares.map((s, i) => (
-                    <span key={i} className="rounded bg-blue-50 px-2 py-0.5 text-xs text-blue-700">
+                    <span key={i} className="badge badge-primary badge-outline badge-sm whitespace-nowrap">
                       {s.share_id}{s.can_write ? ' · 读写' : s.can_read ? ' · 只读' : ''}{s.allowed_path && s.allowed_path !== '/' ? ` · 限 ${s.allowed_path}` : ''}
                     </span>
                   ))}
@@ -381,15 +393,15 @@ function CreateRoleModal({ onClose, onDone }: { onClose: () => void; onDone: () 
   }
 
   return (
-    <Modal title="新建角色" onClose={onClose}>
+    <Modal title="新建角色" onClose={onClose} size="sm">
       <form onSubmit={submit} className="space-y-3">
         <Field label="角色标识(英文, 如 visitor/editor)" value={name} onChange={setName} required />
         <Field label="显示名(如: 只读访客)" value={displayName} onChange={setDisplayName} />
         <Field label="描述(可选)" value={description} onChange={setDescription} />
-        {error && <div className="rounded bg-red-50 px-3 py-2 text-sm text-red-600">{error}</div>}
+        {error && <div className="alert alert-error text-sm"><span className="break-all">{error}</span></div>}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100">取消</button>
-          <button type="submit" disabled={busy} className="rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-50">
+          <button type="button" onClick={onClose} className="btn btn-sm whitespace-nowrap">取消</button>
+          <button type="submit" disabled={busy} className="btn btn-primary btn-sm whitespace-nowrap">
             {busy ? '创建中…' : '创建'}
           </button>
         </div>
@@ -460,36 +472,36 @@ function RoleSharesModal({ role, shares, onClose, onDone }: {
   }
 
   return (
-    <Modal title={`授权共享盘 — ${role.display_name || role.name}`} onClose={onClose}>
-      <p className="mb-3 text-sm text-gray-600">勾选该角色可访问的共享盘与读写权限(保存为全量覆盖)。限制目录默认 / 表示整盘; 填如 /MUSIC 则用户只能看到并访问该目录及子树。</p>
+    <Modal title={`授权共享盘 — ${role.display_name || role.name}`} onClose={onClose} size="md">
+      <p className="mb-3 text-sm opacity-60">勾选该角色可访问的共享盘与读写权限(保存为全量覆盖)。限制目录默认 / 表示整盘; 填如 /MUSIC 则用户只能看到并访问该目录及子树。</p>
       <div className="space-y-2">
         {allShareIds.map((id) => {
           const g = grants[id] || { can_read: false, can_write: false, allowed_path: '/' }
           const enabled = g.can_read || g.can_write
           return (
-            <div key={id} className="rounded border px-3 py-2">
+            <div key={id} className="rounded border border-base-200 px-3 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm">{shareName(id)} <span className="text-xs text-gray-400">({id})</span></span>
+                <span className="text-sm">{shareName(id)} <span className="text-xs opacity-40">({id})</span></span>
                 <div className="flex shrink-0 gap-3">
                   <label className="flex items-center gap-1 text-sm">
-                    <input type="checkbox" checked={g.can_read} onChange={() => toggle(id, 'can_read')} />
+                    <input type="checkbox" className="checkbox checkbox-sm" checked={g.can_read} onChange={() => toggle(id, 'can_read')} />
                     读
                   </label>
                   <label className="flex items-center gap-1 text-sm">
-                    <input type="checkbox" checked={g.can_write} onChange={() => toggle(id, 'can_write')} disabled={!g.can_read && !g.can_write} />
+                    <input type="checkbox" className="checkbox checkbox-sm" checked={g.can_write} onChange={() => toggle(id, 'can_write')} disabled={!g.can_read && !g.can_write} />
                     写
                   </label>
                 </div>
               </div>
               {enabled && (
                 <div className="mt-2 flex items-center gap-2">
-                  <label className="text-xs text-gray-500 whitespace-nowrap">限制目录</label>
+                  <label className="whitespace-nowrap text-xs opacity-60">限制目录</label>
                   <input
                     type="text"
                     value={g.allowed_path}
                     onChange={(e) => setPath(id, e.target.value)}
                     placeholder="/ (整盘)"
-                    className="w-full rounded border px-2 py-1 text-sm focus:border-blue-500 focus:outline-none"
+                    className="input input-bordered input-sm w-full min-w-0"
                   />
                 </div>
               )}
@@ -497,10 +509,10 @@ function RoleSharesModal({ role, shares, onClose, onDone }: {
           )
         })}
       </div>
-      {error && <div className="mt-3 rounded bg-red-50 px-3 py-2 text-sm text-red-600">{error}</div>}
+      {error && <div className="alert alert-error mt-3 text-sm"><span className="break-all">{error}</span></div>}
       <div className="mt-4 flex justify-end gap-2">
-        <button onClick={onClose} className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100">取消</button>
-        <button onClick={save} disabled={busy} className="rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-50">
+        <button onClick={onClose} className="btn btn-sm whitespace-nowrap">取消</button>
+        <button onClick={save} disabled={busy} className="btn btn-primary btn-sm whitespace-nowrap">
           {busy ? '保存中…' : '保存授权'}
         </button>
       </div>
@@ -509,33 +521,8 @@ function RoleSharesModal({ role, shares, onClose, onDone }: {
 }
 
 // ---------- 通用小组件 ----------
-
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
-  // 移动端改造(2026-12-16 review 修复): onClose 之前声明了但没接线 —
-  // 点遮罩/按 ESC 都关不掉弹窗。现在补上: 遮罩点击关闭 + ESC 关闭。
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40 p-4"
-      onClick={onClose}
-    >
-      <div
-        className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-lg bg-white p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h3 className="mb-4 text-lg font-bold">{title}</h3>
-        {children}
-      </div>
-    </div>
-  )
-}
+// (2026-12-16 换肤: 原文件内私有 Modal 已删除 — 全站统一走
+//  components/Modal.tsx, 三退路: 按钮+遮罩+ESC, max-h 内滚。)
 
 function Field({ label, value, onChange, type = 'text', required }: {
   label: string; value: string; onChange: (v: string) => void; type?: string; required?: boolean
@@ -547,7 +534,7 @@ function Field({ label, value, onChange, type = 'text', required }: {
         type={type}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded border px-3 py-2 focus:border-blue-500 focus:outline-none"
+        className="input input-bordered w-full"
         required={required}
       />
     </div>

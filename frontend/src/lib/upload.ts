@@ -172,11 +172,6 @@ export class ChunkUploader {
       status.missing && status.missing.length > 0
         ? status.missing
         : this.allChunks().filter((i) => !this.task.sentChunks.has(i))
-    // 强制日志探测(2026-12-09): 确认 missing 计算结果, 定位"没发 PUT"到底卡在哪。
-    console.log('[upload] init 完成 uploadId=', this.task.uploadId,
-      'chunkCount=', this.task.chunkCount,
-      'status.received=', status.received, 'status.missing=', status.missing)
-    console.log('[upload] 开始遍历缺失分片:', missing)
 
     // 3. 并发传缺失片(最多 MAX_CONCURRENT 路)
     this.abortCtrl = new AbortController()
@@ -231,8 +226,6 @@ export class ChunkUploader {
     const end = Math.min(start + CHUNK_SIZE, this.file.size)
     const blob = this.file.slice(start, end)
     const buf = await blob.arrayBuffer()
-    // 强制日志探测(2026-12-09): 发 PUT 之前必须打印, 证明控制流走到了这里。
-    console.log('准备发送分片:', index, 'Blob大小:', blob.size)
     const hash = await sha256Hex(buf)
 
     for (let attempt = 0; attempt <= retries; attempt++) {

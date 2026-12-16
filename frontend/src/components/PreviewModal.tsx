@@ -1,4 +1,4 @@
-// PreviewModal.tsx — 文件在线预览弹窗(2026-12-11 新增)。
+// PreviewModal.tsx — 文件在线预览弹窗(2026-12-11 新增; 2026-12-16 换肤)。
 //
 // 支持: 图片(<img>)、文本/代码(<pre> 严格 XSS 转义)、视频(<video controls>)、
 // 音频(<audio controls>)。src 一律指向带 Cookie 的正常下载接口
@@ -9,9 +9,13 @@
 //     dangerouslySetInnerHTML — XSS 天然免疫;
 //   - 大文本(>5MB)不内联(调用方已拦截, 这里再兜底一层);
 //   - 关闭弹窗时 revoke objectURL / 清空 src, 防内存泄漏与后台继续下载。
+//
+// 弹窗外壳统一走 components/Modal(size=lg): 三退路(✕/遮罩/ESC) +
+// max-h 内滚 + 375px w-full max-w-* 不溢出。
 
 import { useEffect, useRef, useState } from 'react'
 import { extOf, TEXT_PREVIEW_MAX } from '../lib/media'
+import Modal from './Modal'
 
 export interface PreviewTarget {
   /** 共享 ID */
@@ -73,15 +77,6 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
     }
   }, [])
 
-  // ESC 关闭
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
-
   const renderBody = () => {
     switch (target.kind) {
       case 'image':
@@ -108,10 +103,10 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
           </div>
         )
       case 'text':
-        if (loading) return <div className="py-8 text-center text-gray-500">加载中…</div>
-        if (err) return <div className="py-8 text-center text-red-600">{err}</div>
+        if (loading) return <div className="py-8 text-center opacity-60">加载中…</div>
+        if (err) return <div className="py-8 text-center text-error">{err}</div>
         return (
-          <pre className="max-h-[70vh] overflow-auto rounded bg-gray-900 p-4 text-sm leading-relaxed text-gray-100">
+          <pre className="max-h-[70vh] overflow-auto rounded bg-neutral p-4 text-sm leading-relaxed text-neutral-content">
             {text}
           </pre>
         )
@@ -121,44 +116,30 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
   const ext = extOf(target.name)
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-60 p-4"
-      onClick={onClose}
-    >
-      <div
-        className="max-h-[90vh] w-full max-w-4xl overflow-auto rounded-lg bg-white p-4 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-3 flex items-center justify-between border-b pb-2">
-          <div className="min-w-0">
-            <span className="truncate font-medium" title={target.path}>
-              {target.name}
+    <Modal
+      title={
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate" title={target.path}>{target.name}</span>
+          {ext && (
+            <span className="badge badge-ghost badge-sm shrink-0">
+              {ext.toUpperCase()}
             </span>
-            {ext && (
-              <span className="ml-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-500">
-                {ext.toUpperCase()}
-              </span>
-            )}
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <a
-              href={downloadUrl}
-              className="rounded border px-2 py-1 text-xs hover:bg-gray-100"
-              download
-            >
-              下载
-            </a>
-            <button
-              onClick={onClose}
-              className="rounded border px-2 py-1 text-xs hover:bg-gray-100"
-              title="关闭 (Esc)"
-            >
-              ✕
-            </button>
-          </div>
-        </div>
-        {renderBody()}
+          )}
+        </span>
+      }
+      onClose={onClose}
+      size="lg"
+    >
+      <div className="mb-3 flex justify-end">
+        <a
+          href={downloadUrl}
+          className="btn btn-xs"
+          download
+        >
+          下载
+        </a>
       </div>
-    </div>
+      {renderBody()}
+    </Modal>
   )
 }
