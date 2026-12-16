@@ -4,9 +4,10 @@ import { useAuth, roleLabel } from '../lib/auth'
 import ThemeMenu from './ThemeMenu'
 import Icon from './icons'
 
-// AppHeader — 全站共用响应式顶栏(2026-12-16 移动端改造 + 换肤轮图标化)。
-// 桌面端(md+)保持原横向布局, 入口图标化(文字保留在 title/无障碍标签);
-// 手机端(<md)折叠为汉堡抽屉, 条目横排且点击关闭 — md 断点逻辑不变。
+// AppHeader — 全站共用响应式顶栏(2026-12-16 视觉返工)。
+// 全宽顶栏 + 微妙底边线 + 背景模糊; 内部内容与主体同宽(max-w-7xl)。
+// 桌面端(md+)保持原横向布局, 入口图标化; 手机端(<md)折叠为汉堡抽屉,
+// 条目横排且点击关闭 — md 断点逻辑不变。
 // 所有按钮/链接强制 whitespace-nowrap, 杜绝单字竖排。
 interface Props {
   title: string
@@ -29,8 +30,8 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
     'flex w-full items-center gap-2 whitespace-nowrap rounded px-3 py-2 text-left text-sm hover:bg-base-200'
 
   return (
-    <header className="border-b border-base-200 bg-base-100">
-      <div className="flex items-center justify-between gap-2 px-4 py-3 md:px-6 md:py-4">
+    <header className="sticky top-0 z-40 border-b border-base-200 bg-base-100/80 backdrop-blur-md">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-3 md:px-6 md:py-4">
         {/* 左: 返回按钮 + 标题 + 附加元素 */}
         <div className="flex min-w-0 items-center gap-2 md:gap-4">
           {back}
@@ -39,7 +40,7 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
         </div>
 
         {/* 右(桌面端): 图标化入口 */}
-        <div className="hidden items-center gap-2 md:flex">
+        <div className="hidden items-center gap-1 md:flex">
           <Link to="/trash" className="btn btn-ghost btn-sm gap-1" title="回收站">
             <Icon name="trash" className="h-4 w-4" />
             <span className="whitespace-nowrap text-sm">回收站</span>
@@ -58,7 +59,7 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
           )}
           {user?.ip && (
             <span
-              className="badge badge-outline badge-sm whitespace-nowrap"
+              className="badge badge-ghost badge-sm whitespace-nowrap"
               title="你的访问 IP(登录时记录)"
             >
               IP {user.ip}
