@@ -98,6 +98,14 @@ func main() {
 	fileSvc.SetUploadGuard(guard)
 	writeSvc.SetUploadGuard(guard)
 
+	// 移动/复制服务(2026-12-16): 同共享移动同步 rename(handler 直接走
+	// writeSvc.Rename); 复制/跨共享移动走 transfer_tasks 异步任务。
+	// 权限读侧复用 AccessRepoAdapter.CanRead, 写侧 CanWrite; uploadGuard
+	// 复用上传活跃路径拦截(与 mkdir/rename/delete 同语义)。
+	transferSvc := service.NewTransferService(bizDB, shareRepoAdapter, accessRepoAdapter,
+		accessRepoAdapter, guard, logger)
+	transferSvc.SetTransferAuditor(&transferAuditorAdapter{logger: auditLogger})
+
 	// 认证 provider(可插拔)
 	provider, err := auth.NewProvider(cfg.Auth.Provider, userRepo, cfg.Auth.BcryptCost)
 	if err != nil {
@@ -121,6 +129,7 @@ func main() {
 		Files:    fileSvc,
 		Writes:   writeSvc,
 		Trash:    trashSvc,
+		Transfers: transferSvc,
 		Uploads:  uploadSvc,
 		Audit:    auditLogger,
 		CSRFSec:  csrfSec,
@@ -243,6 +252,21 @@ func main() {
 type mergeAuditorAdapter struct{ logger *audit.Logger }
 
 func (a mergeAuditorAdapter) LogMergeEvent(userID, action, resource, detail string, ok bool) {
+	a.logger.Log(audit.Event{
+		UserID:   userID,
+		Action:   action,
+		Resource: resource,
+		Detail:   detail,
+		Success:  ok,
+	})
+}
+
+// transferAuditorAdapter 把 service.TransferAuditor 接到 *audit.Logger
+// (2026-12-16 移动/复制异步任务终态审计; 与 mergeAuditorAdapter 同构 —
+// 后台 goroutine 无 http.Request, IP 留空, username 由 audit 侧按 userID 反查可空)。
+type transferAuditorAdapter struct{ logger *audit.Logger }
+
+func (a transferAuditorAdapter) LogTransferEvent(userID, action, resource, detail string, ok bool) {
 	a.logger.Log(audit.Event{
 		UserID:   userID,
 		Action:   action,

@@ -97,6 +97,27 @@ export interface TrashItem {
   is_dir: boolean
 }
 
+// 移动/复制异步任务(2026-12-16)
+export interface TransferTask {
+  id: string
+  mode: 'copy' | 'move'
+  src_share_id: string
+  src_path: string
+  dst_share_id: string
+  dst_path: string
+  name: string
+  is_dir: boolean
+  state: 'running' | 'completed' | 'failed'
+  bytes_done: number
+  bytes_total: number
+  entries_done: number
+  entries_total: number
+  error?: string
+  created_at: string
+  updated_at: string
+  finished_at?: string
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(BASE + path, {
     credentials: 'include',
@@ -155,6 +176,26 @@ export const api = {
       `/api/shares/${shareId}/files?path=${encodeURIComponent(path)}&confirm=1${recursive ? '&recursive=1' : ''}`,
       { method: 'DELETE', headers: { 'X-CSRF-Token': csrfToken } },
     ),
+
+  // ---- 移动/复制(2026-12-16) ----
+  // mode=move 且同共享 → 后端同步 os.Rename, 返回 {status:"moved"};
+  // 复制/跨共享 → 202 返回 {status:"accepted", task}, 前端轮询 transferGet。
+  transferStart: (body: {
+    mode: 'copy' | 'move'
+    src_share_id: string
+    src_path: string
+    dst_share_id: string
+    dst_dir: string
+  }, csrfToken: string) =>
+    request<{ status: string; task?: TransferTask }>('/api/transfers', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify(body),
+    }),
+
+  transferGet: (id: string) => request<TransferTask>(`/api/transfers/${encodeURIComponent(id)}`),
+
+  transferList: () => request<{ tasks: TransferTask[] }>('/api/transfers'),
 
   // ---- 回收站(Soft Delete, 2026-12-12): 删除=移入共享盘 .trash/, 可恢复 ----
   trashList: () => request<{ items: TrashItem[] }>('/api/trash'),

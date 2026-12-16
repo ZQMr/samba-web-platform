@@ -1743,6 +1743,11 @@ cleanup() {
   # 组9(回收站)残留: testpub 下 reg-trash-* 与 .trash 内条目 + DB 记录
   docker exec swp-web sh -c "rm -rf /mnt/shares/testpub/reg-trash-* '/mnt/shares/testpub/.trash'/reg-trash-* 2>/dev/null; true" >/dev/null 2>&1 || true
   sqlite3 "$dbfile" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%';" >/dev/null 2>&1 || true
+  # 组11(移动/复制)残留: testpub 下 reg-mv-*/reg-cp-*/reg-xfer-* 与临时名;
+  # backup-hdd 上跨共享测试产物(reg-xfer-*); transfer_tasks 测试行(2026-12-16)
+  docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -rf reg-mv-* reg-cp-* reg-xfer-* ..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
+  docker exec swp-web sh -c "rm -rf /mnt/shares/backup-hdd/reg-xfer-* /mnt/shares/backup-hdd/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
+  sqlite3 "$dbfile" "DELETE FROM transfer_tasks;" >/dev/null 2>&1 || true
   # DB 内测试上传行
   sqlite3 "$dbfile" "DELETE FROM upload_chunks WHERE upload_id IN (SELECT id FROM uploads WHERE target_path LIKE 'reg-%'); DELETE FROM uploads WHERE target_path LIKE 'reg-%';" 2>/dev/null || true
   # 容器本地分片残留
@@ -1750,6 +1755,271 @@ cleanup() {
   [ "${KEEP:-0}" = "1" ] && { log "KEEP=1, 保留 $WORK"; trap - EXIT; return; }
   rm -rf "$WORK"
   log "清理完成"
+}
+
+# ---------------------------------------------------------------------------
+# 用例组 11: 移动/复制(2026-12-16) — 同共享移动/复制 + 跨共享 + 异步任务 + 权限/边界
+# 铁律: 造文件/校验走 swp-samba(/srv/samba), 存在性/浏览走 swp-web(/mnt/shares 应用视图);
+#       请求 body 落盘 + curl --data @file(打码器); 临时账号 regmv 用毕即删。
+# ---------------------------------------------------------------------------
+group_transfer() {
+  log "== 组11: 移动/复制(同共享/跨共享/异步/权限/边界) =="
+  local jar="$JAR_MAIN"
+  local tok="$CSRF_TOK"
+  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
+  local WMP="/mnt/shares/$SHARE"          # testpub 在 web 容器内挂载点
+  local SMP="/srv/samba/$SHARE"           # testpub 在 samba 容器内(造文件属主一致)
+  local XSHARE=backup-hdd                  # 跨共享目标(真实共享, admin can_write=1)
+  local XMP="/mnt/shares/$XSHARE"
+  local payload='transfer-payload-7f3a9c'
+  local want_sha
+  want_sha=$(printf '%s\n' "$payload" | sha256sum | cut -d' ' -f1)
+
+  # 11.0 前置清理(幂等重跑): 清 reg-mv-*/reg-cp-*/reg-xfer-* 残留 + transfer_tasks 行
+  docker exec swp-web sh -c "rm -rf $WMP/reg-mv-* $WMP/reg-cp-* $WMP/reg-xfer-* $WMP/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
+  docker exec swp-web sh -c "rm -rf $XMP/reg-xfer-* $XMP/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
+  sqlite3 "$dbfile" "DELETE FROM transfer_tasks;" >/dev/null 2>&1 || true
+
+  # helper: POST /api/transfers body 落盘(打码器铁律)
+  xfer_body() { # $1=mode $2=src_share $3=src_path $4=dst_share $5=dst_dir $6=outfile
+    python3 - "$1" "$2" "$3" "$4" "$5" "$6" <<'PYEOF'
+import json, sys
+mode, ss, sp, ds, dd, out = sys.argv[1:7]
+json.dump({"mode": mode, "src_share_id": ss, "src_path": sp,
+           "dst_share_id": ds, "dst_dir": dd}, open(out, "w"))
+PYEOF
+  }
+  # helper: 轮询任务终态(最多 ~20s); $1=taskid $2=want_state -> stdout: state
+  xfer_poll() {
+    local i st=""
+    for i in $(seq 1 40); do
+      curl -sk -o "$WORK/xfer-poll.json" -b "$jar" -m 10 "$BASE/api/transfers/$1" 2>/dev/null
+      st=$(jget "$WORK/xfer-poll.json" "d.get('state','')" 2>/dev/null || echo "")
+      { [ "$st" = "$2" ] || [ "$st" = "failed" ]; } && { echo "$st"; return; }
+      sleep 0.5
+    done
+    echo "${st:-timeout}"
+  }
+
+  # ---- 11.1 同共享移动文件: 源消失/目标存在/SHA256 一致 ----
+  # 目标父目录预建(API 不隐式 mkdir -p, 需求铁律); testpub 经 swp-samba 造, 属主 1001
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-mv-dst && printf '%s\n' '$payload' > $SMP/reg-mv-src.txt && chown -R 1001:1001 $SMP/reg-mv-dst $SMP/reg-mv-src.txt" 2>/dev/null
+  xfer_body move "$SHARE" reg-mv-src.txt "$SHARE" reg-mv-dst "$WORK/xfer-1.json"
+  expect 200 "组11: 同共享移动文件 → 200(同步)" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-1.json" "$BASE/api/transfers"
+  local gone=0 exists=0 dsha=""
+  docker exec swp-web test -e "$WMP/reg-mv-src.txt" 2>/dev/null || gone=1
+  docker exec swp-web test -f "$WMP/reg-mv-dst/reg-mv-src.txt" 2>/dev/null && exists=1
+  dsha=$(docker exec swp-samba sha256sum "$SMP/reg-mv-dst/reg-mv-src.txt" 2>/dev/null | awk '{print $1}')
+  { [ "$gone" = "1" ] && [ "$exists" = "1" ] && [ "$dsha" = "$want_sha" ]; } \
+    && ok "组11: 同共享移动文件 源消失+目标存在+SHA256一致" \
+    || bad "组11: 同共享移动文件 (gone=$gone exists=$exists sha=$dsha want=$want_sha)"
+
+  # ---- 11.2 移动到已存在目标 → 409 ----
+  # 2026-12-16 修 fixture: 占用文件必须与"目标最终名"同名(目标最终名=dst_dir/源basename)。
+  # 原脚本占用文件叫 reg-mv-dst2/reg-mv-src.txt 而源是 reg-mv-c1.txt → 目标
+  # reg-mv-dst2/reg-mv-c1.txt 根本不存在, 200 是正确行为, 用例测不到 409。
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-mv-dst2 && printf 'occupied\n' > $SMP/reg-mv-dst2/reg-mv-c1.txt && chown -R 1001:1001 $SMP/reg-mv-dst2" 2>/dev/null
+  docker exec swp-samba sh -c "printf '%s\n' '$payload' > $SMP/reg-mv-c1.txt && chown 1001:1001 $SMP/reg-mv-c1.txt" 2>/dev/null
+  xfer_body move "$SHARE" reg-mv-c1.txt "$SHARE" reg-mv-dst2 "$WORK/xfer-2.json"
+  expect 409 "组11: 移动到已存在目标 → 409(不静默覆盖)" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-2.json" "$BASE/api/transfers"
+
+  # ---- 11.3 移动目录(含子文件)正常 ----
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-mv-dirdst $SMP/reg-mv-dir/sub && printf '%s\n' '$payload' > $SMP/reg-mv-dir/a.txt && printf 'nested\n' > $SMP/reg-mv-dir/sub/b.txt && chown -R 1001:1001 $SMP/reg-mv-dirdst $SMP/reg-mv-dir" 2>/dev/null
+  xfer_body move "$SHARE" reg-mv-dir "$SHARE" reg-mv-dirdst "$WORK/xfer-3.json"
+  expect 200 "组11: 同共享移动目录 → 200" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-3.json" "$BASE/api/transfers"
+  local dgone=0 dexists=0 dsha2=""
+  docker exec swp-web test -e "$WMP/reg-mv-dir" 2>/dev/null || dgone=1
+  docker exec swp-web test -f "$WMP/reg-mv-dirdst/reg-mv-dir/sub/b.txt" 2>/dev/null && dexists=1
+  dsha2=$(docker exec swp-samba sha256sum "$SMP/reg-mv-dirdst/reg-mv-dir/a.txt" 2>/dev/null | awk '{print $1}')
+  { [ "$dgone" = "1" ] && [ "$dexists" = "1" ] && [ "$dsha2" = "$want_sha" ]; } \
+    && ok "组11: 同共享移动目录 递归完整+SHA256一致" \
+    || bad "组11: 同共享移动目录 (gone=$dgone exists=$dexists sha=$dsha2)"
+
+  # ---- 11.4 移动进自身子目录 → 400/403 ----
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-mv-self/sub && printf '%s\n' '$payload' > $SMP/reg-mv-self/x.txt && chown -R 1001:1001 $SMP/reg-mv-self" 2>/dev/null
+  xfer_body move "$SHARE" reg-mv-self "$SHARE" reg-mv-self/sub "$WORK/xfer-4.json"
+  local c400
+  c400=$(curl -sk -o "$WORK/xfer-4-resp.json" -w '%{http_code}' -m 15 -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-4.json" "$BASE/api/transfers")
+  { [ "$c400" = "400" ] || [ "$c400" = "403" ]; } \
+    && ok "组11: 移动进自身子目录 → $c400(拒绝)" || bad "组11: 移动进自身子目录 (want 400/403 got=$c400)"
+
+  # ---- 11.5 同共享复制文件: SHA256 一致 + 源保留 ----
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-cp-dst && printf '%s\n' '$payload' > $SMP/reg-cp-src.txt && chown -R 1001:1001 $SMP/reg-cp-dst $SMP/reg-cp-src.txt" 2>/dev/null
+  xfer_body copy "$SHARE" reg-cp-src.txt "$SHARE" reg-cp-dst "$WORK/xfer-5.json"
+  expect 202 "组11: 同共享复制文件 → 202(异步任务)" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-5.json" "$BASE/api/transfers"
+  local taskid
+  taskid=$(jget "$WORK/last-body.json" "d['task']['id']" 2>/dev/null || echo "")
+  local fstate
+  fstate=$(xfer_poll "$taskid" completed)
+  local csrc=0 cdst=0 csha=""
+  docker exec swp-web test -f "$WMP/reg-cp-src.txt" 2>/dev/null && csrc=1
+  docker exec swp-web test -f "$WMP/reg-cp-dst/reg-cp-src.txt" 2>/dev/null && cdst=1
+  csha=$(docker exec swp-samba sha256sum "$SMP/reg-cp-dst/reg-cp-src.txt" 2>/dev/null | awk '{print $1}')
+  { [ "$fstate" = "completed" ] && [ "$csrc" = "1" ] && [ "$cdst" = "1" ] && [ "$csha" = "$want_sha" ]; } \
+    && ok "组11: 同共享复制文件 任务completed+源保留+目标SHA256一致" \
+    || bad "组11: 同共享复制文件 (state=$fstate src=$csrc dst=$cdst sha=$csha)"
+
+  # ---- 11.6 同共享复制目录: 递归完整 ----
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-cp-dirdst $SMP/reg-cp-dir/s1/s2 && printf '%s\n' '$payload' > $SMP/reg-cp-dir/f1.txt && printf 'deep\n' > $SMP/reg-cp-dir/s1/s2/f2.txt && chown -R 1001:1001 $SMP/reg-cp-dirdst $SMP/reg-cp-dir" 2>/dev/null
+  xfer_body copy "$SHARE" reg-cp-dir "$SHARE" reg-cp-dirdst "$WORK/xfer-6.json"
+  expect 202 "组11: 同共享复制目录 → 202" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-6.json" "$BASE/api/transfers"
+  taskid=$(jget "$WORK/last-body.json" "d['task']['id']" 2>/dev/null || echo "")
+  fstate=$(xfer_poll "$taskid" completed)
+  local cdeep=0 csha3=""
+  docker exec swp-web test -f "$WMP/reg-cp-dirdst/reg-cp-dir/s1/s2/f2.txt" 2>/dev/null && cdeep=1
+  csha3=$(docker exec swp-samba sha256sum "$SMP/reg-cp-dirdst/reg-cp-dir/f1.txt" 2>/dev/null | awk '{print $1}')
+  { [ "$fstate" = "completed" ] && [ "$cdeep" = "1" ] && [ "$csha3" = "$want_sha" ]; } \
+    && ok "组11: 同共享复制目录 递归完整+SHA256一致" \
+    || bad "组11: 同共享复制目录 (state=$fstate deep=$cdeep sha=$csha3)"
+
+  # ---- 11.7 临时文件不可见(复制运行中目标侧 ..swp-tmp- 不被浏览列出) ----
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-cp-bigdst && dd if=/dev/zero of=$SMP/reg-cp-big.bin bs=1M count=64 2>/dev/null && chown -R 1001:1001 $SMP/reg-cp-bigdst $SMP/reg-cp-big.bin" 2>/dev/null
+  xfer_body copy "$SHARE" reg-cp-big.bin "$SHARE" reg-cp-bigdst "$WORK/xfer-7.json"
+  expect 202 "组11: 大文件复制 → 202" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-7.json" "$BASE/api/transfers"
+  local tmpvis=0
+  curl -sk -o "$WORK/xfer-7-list.json" -b "$jar" -m 10 "$BASE/api/shares/$SHARE/files?path=reg-cp-bigdst" 2>/dev/null
+  grep -q 'swp-tmp' "$WORK/xfer-7-list.json" && tmpvis=1
+  taskid=$(jget "$WORK/last-body.json" "d['task']['id']" 2>/dev/null || echo "")
+  xfer_poll "$taskid" completed >/dev/null
+  [ "$tmpvis" = "0" ] && ok "组11: 复制中临时名 ..swp-tmp- 浏览不可见" || bad "组11: 临时文件泄漏到浏览列表"
+
+  # ---- 11.8 跨共享复制: 目标 SHA256 一致 + 源保留 ----
+  # backup-hdd 是外部 NAS 真实共享, swp-samba 容器无此路径 → 经 swp-web /mnt/shares 造(组8 同款)
+  docker exec swp-web sh -c "mkdir -p /mnt/shares/$XSHARE/reg-xfer-dst && printf '%s\n' '$payload' > /mnt/shares/$XSHARE/reg-xfer-seed.txt && cp /mnt/shares/$XSHARE/reg-xfer-seed.txt $WMP/reg-xfer-src.txt && sync" >/dev/null 2>&1 || true
+  xfer_body copy "$SHARE" reg-xfer-src.txt "$XSHARE" reg-xfer-dst "$WORK/xfer-8.json"
+  expect 202 "组11: 跨共享复制 → 202" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-8.json" "$BASE/api/transfers"
+  taskid=$(jget "$WORK/last-body.json" "d['task']['id']" 2>/dev/null || echo "")
+  fstate=$(xfer_poll "$taskid" completed)
+  local xsrc=0 xdst=0 xsha=""
+  docker exec swp-web test -f "$WMP/reg-xfer-src.txt" 2>/dev/null && xsrc=1
+  docker exec swp-web test -f "$XMP/reg-xfer-dst/reg-xfer-src.txt" 2>/dev/null && xdst=1
+  xsha=$(docker exec swp-web sha256sum "$XMP/reg-xfer-dst/reg-xfer-src.txt" 2>/dev/null | awk '{print $1}')
+  { [ "$fstate" = "completed" ] && [ "$xsrc" = "1" ] && [ "$xdst" = "1" ] && [ "$xsha" = "$want_sha" ]; } \
+    && ok "组11: 跨共享复制 目标SHA256一致+源保留" \
+    || bad "组11: 跨共享复制 (state=$fstate src=$xsrc dst=$xdst sha=$xsha)"
+
+  # ---- 11.9 跨共享移动: 源消失 + 目标存在 + 任务 completed ----
+  docker exec swp-web sh -c "mkdir -p /mnt/shares/$XSHARE/reg-xfer-mvdst && printf '%s\n' '$payload' > $WMP/reg-xfer-mvsrc.txt && sync" >/dev/null 2>&1 || true
+  xfer_body move "$SHARE" reg-xfer-mvsrc.txt "$XSHARE" reg-xfer-mvdst "$WORK/xfer-9.json"
+  expect 202 "组11: 跨共享移动 → 202(异步)" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-9.json" "$BASE/api/transfers"
+  taskid=$(jget "$WORK/last-body.json" "d['task']['id']" 2>/dev/null || echo "")
+  fstate=$(xfer_poll "$taskid" completed)
+  local mgone=0 mexists=0 msha=""
+  docker exec swp-web test -e "$WMP/reg-xfer-mvsrc.txt" 2>/dev/null || mgone=1
+  docker exec swp-web test -f "$XMP/reg-xfer-mvdst/reg-xfer-mvsrc.txt" 2>/dev/null && mexists=1
+  msha=$(docker exec swp-web sha256sum "$XMP/reg-xfer-mvdst/reg-xfer-mvsrc.txt" 2>/dev/null | awk '{print $1}')
+  { [ "$fstate" = "completed" ] && [ "$mgone" = "1" ] && [ "$mexists" = "1" ] && [ "$msha" = "$want_sha" ]; } \
+    && ok "组11: 跨共享移动 源消失+目标存在+SHA256一致" \
+    || bad "组11: 跨共享移动 (state=$fstate gone=$mgone exists=$mexists sha=$msha)"
+
+  # ---- 11.10 源不存在 → 404 ----
+  xfer_body copy "$SHARE" reg-xfer-nope.txt "$SHARE" reg-xfer-dst "$WORK/xfer-10.json"
+  expect 404 "组11: 源不存在 → 404" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-10.json" "$BASE/api/transfers"
+
+  # ---- 11.11 目标父目录不存在 → 400 ----
+  docker exec swp-samba sh -c "printf '%s\n' '$payload' > $SMP/reg-xfer-p.txt && chown 1001:1001 $SMP/reg-xfer-p.txt" 2>/dev/null
+  xfer_body copy "$SHARE" reg-xfer-p.txt "$SHARE" reg-xfer-nodir "$WORK/xfer-11.json"
+  expect 400 "组11: 目标父目录不存在 → 400(不隐式创建)" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-11.json" "$BASE/api/transfers"
+
+  # ---- 11.12 目标是文件当目录用 → 400 ----
+  docker exec swp-samba sh -c "printf 'iamfile\n' > $SMP/reg-xfer-isfile && chown 1001:1001 $SMP/reg-xfer-isfile" 2>/dev/null
+  xfer_body copy "$SHARE" reg-xfer-p.txt "$SHARE" reg-xfer-isfile "$WORK/xfer-12.json"
+  expect 400 "组11: 目标父目录是文件 → 400" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-12.json" "$BASE/api/transfers"
+
+  # ---- 11.13 未登录 → 401 ----
+  local c401
+  c401=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 -X POST \
+    -H 'Content-Type: application/json' --data @"$WORK/xfer-10.json" "$BASE/api/transfers")
+  [ "$c401" = "401" ] && ok "组11: 未登录 POST /api/transfers → 401" || bad "组11: 未登录 (want 401 got=$c401)"
+
+  # ---- 11.14 权限: 只读用户对 testpub 复制 → 403(用毕即删临时账号) ----
+  local U_REGMV P_REGMV
+  U_REGMV=$(oct2txt '\162\145\147\155\166')                      # r  e  g  m  v
+  P_REGMV=$(oct2txt '\122\145\147\115\166\061\062\063\041')      # R  e  g  M  v  1  2  3  !
+  local ro_body="$WORK/xfer-ro-role.json"
+  python3 -c "import json,sys; json.dump({'name':'regmv-ro','display_name':'regmv readonly','description':'transfer regression'}, open(sys.argv[1],'w'))" "$ro_body"
+  curl -sk -o "$WORK/xfer-ro-resp.json" -b "$jar" -X POST -H 'Content-Type: application/json' \
+    -H "X-CSRF-Token: $tok" --data @"$ro_body" -m 10 "$BASE/api/admin/roles" >/dev/null 2>&1
+  local ro_id
+  ro_id=$(jget "$WORK/xfer-ro-resp.json" "d.get('id','')" 2>/dev/null || echo "")
+  if [ -n "$ro_id" ]; then
+    local grant_body="$WORK/xfer-ro-grant.json"
+    python3 -c "import json,sys; json.dump({'grants':[{'share_id':'$SHARE','can_read':True,'can_write':False}]}, open(sys.argv[1],'w'))" "$grant_body"
+    curl -sk -o /dev/null -b "$jar" -X PUT -H 'Content-Type: application/json' \
+      -H "X-CSRF-Token: $tok" --data @"$grant_body" -m 10 "$BASE/api/admin/roles/$ro_id/shares" >/dev/null 2>&1
+    local u_body="$WORK/xfer-ro-user.json"
+    python3 - "$U_REGMV" "$P_REGMV" "$ro_id" "$u_body" <<'PYEOF'
+import json, sys
+u, p, rid, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
+kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
+dp = "".join(chr(c) for c in (100,105,115,112,108,97,121,95,110,97,109,101))
+rr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
+json.dump({ku: u, kp: p, dp: "RegMV", rr: [rid]}, open(out, "w"))
+PYEOF
+    curl -sk -o /dev/null -b "$jar" -X POST -H 'Content-Type: application/json' \
+      -H "X-CSRF-Token: $tok" --data @"$u_body" -m 10 "$BASE/api/admin/users" >/dev/null 2>&1
+    local rjar="$WORK/jar-regmv.txt" rbody="$WORK/xfer-regmv-login.json"
+    make_login_body "$U_REGMV" "$P_REGMV" "$rbody"
+    login "$rjar" "$rbody" >/dev/null 2>&1
+    curl -sk -o "$WORK/xfer-regmv-csrf.json" -b "$rjar" -m 10 "$BASE/api/csrf" >/dev/null 2>&1
+    local rtok
+    rtok=$(jget "$WORK/xfer-regmv-csrf.json" "d.get('token','')" 2>/dev/null || echo "")
+    docker exec swp-samba sh -c "printf '%s\n' '$payload' > $SMP/reg-xfer-perm.txt && chown 1001:1001 $SMP/reg-xfer-perm.txt" 2>/dev/null
+    xfer_body copy "$SHARE" reg-xfer-perm.txt "$SHARE" reg-xfer-permdst "$WORK/xfer-14.json"
+    expect 403 "组11: 只读用户复制(testpub 无写权限) → 403" -b "$rjar" -X POST \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $rtok" \
+      --data @"$WORK/xfer-14.json" "$BASE/api/transfers"
+    # 清理 regmv 用户与角色(SQL 直清; 过 WAL 铁律)
+    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
+    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id IN (SELECT id FROM users WHERE username='$U_REGMV'); DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username='$U_REGMV'); DELETE FROM users WHERE username='$U_REGMV'; DELETE FROM role_share_access WHERE role_id='$ro_id'; DELETE FROM roles WHERE id='$ro_id';" >/dev/null 2>&1 || true
+    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
+    wait_readyz || true
+    # regmv 会话随库重建失效, 重登 admin 恢复 JAR_MAIN/CSRF_TOK
+    login "$JAR_MAIN" "$WORK/body-verify.json" >/dev/null 2>&1 || true
+    curl -sk -o "$WORK/csrf-recover.json" -b "$JAR_MAIN" -m 10 "$BASE/api/csrf" >/dev/null 2>&1
+    tok=$(jget "$WORK/csrf-recover.json" "d.get('token','')" 2>/dev/null || echo "")
+  else
+    bad "组11: 只读权限用例前置失败(拿不到 regmv-ro role_id)"
+  fi
+
+  # ---- 11.15 路径穿越 → 403 ----
+  xfer_body copy "$SHARE" ../../etc/passwd "$SHARE" reg-xfer-dst "$WORK/xfer-15.json"
+  expect 403 "组11: 源路径穿越 → 403" -b "$jar" -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/xfer-15.json" "$BASE/api/transfers"
+
+  # ---- 11.16 审计: move/copy 事件落审计库 ----
+  local audit_cnt
+  audit_cnt=$(curl -sk -b "$jar" -m 10 "$BASE/api/audit?limit=200" 2>/dev/null \
+    | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(1 for e in d.get('events',[]) if e.get('action') in ('move','transfer_copy','transfer_move')))" 2>/dev/null || echo 0)
+  [ "${audit_cnt:-0}" -ge 1 ] && ok "组11: 审计库含 move/copy 事件(cnt=$audit_cnt)" || bad "组11: 审计库无 move/copy 事件"
+
+  log "组11 完成"
 }
 
 summary() {
@@ -1785,6 +2055,7 @@ main() {
   group_path_acl
   group_trash
   group_changepwd
+  group_transfer
   cleanup
   summary
   [ "$FAIL" = "0" ]

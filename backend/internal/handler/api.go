@@ -42,6 +42,8 @@ type API struct {
 	RBAC       *service.RBACService
 	// Trash 回收站服务(2026-12-12 Soft Delete)。
 	Trash      *service.TrashService
+	// Transfers 移动/复制服务(2026-12-16): 同共享移动同步 + 复制/跨共享异步任务。
+	Transfers  *service.TransferService
 	Roles      *repository.RoleRepo
 	RoleAccess *repository.RoleAccessRepo
 	UserRoles  *repository.UserRoleRepo
@@ -80,6 +82,10 @@ func (a *API) Register(mux *http.ServeMux) {
 	authed.HandleFunc("POST /api/shares/{id}/mkdir", a.mkdir)
 	authed.HandleFunc("POST /api/shares/{id}/rename", a.rename)
 	authed.HandleFunc("DELETE /api/shares/{id}/files", a.deleteFile)
+	// 移动/复制(2026-12-16): 同共享移动同步 rename; 复制/跨共享异步任务+轮询。
+	authed.HandleFunc("POST /api/transfers", a.transferStart)
+	authed.HandleFunc("GET /api/transfers", a.transferList)
+	authed.HandleFunc("GET /api/transfers/{id}", a.transferGet)
 	// 阶段3: 分片上传四接口(+abort)
 	authed.HandleFunc("POST /api/uploads/init", a.uploadInit)
 	authed.HandleFunc("PUT /api/uploads/{id}/chunks/{index}", a.uploadChunk)

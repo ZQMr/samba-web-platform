@@ -5,6 +5,7 @@ import AppHeader from '../components/AppHeader'
 import { ChunkUploader } from '../lib/upload'
 import CapacityBar, { formatBytes } from '../components/CapacityBar'
 import PreviewModal, { PreviewTarget } from '../components/PreviewModal'
+import MoveCopyModal from '../components/MoveCopyModal'
 import { mediaKind, canPreview, buildM3U, downloadM3U, toAbsoluteUrl } from '../lib/media'
 
 type SortKey = 'name' | 'size' | 'mod_time'
@@ -60,6 +61,10 @@ export default function FilesPage() {
   const [confirmRecursive, setConfirmRecursive] = useState(false)
   const [actionError, setActionError] = useState('')
   const [busy, setBusy] = useState(false)
+
+  // ---- 移动/复制弹窗(2026-12-16) ----
+  // transferTarget 非空时渲染 MoveCopyModal; 存源条目信息(共享内相对路径)。
+  const [transferTarget, setTransferTarget] = useState<{ name: string; path: string; isDir: boolean } | null>(null)
 
   // ---- 多媒体预览/本地播放状态(2026-12-11 新增) ----
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
@@ -639,6 +644,19 @@ export default function FilesPage() {
                               删除
                             </button>
                           )}
+                          {/* 移动/复制(2026-12-16): 文件与目录都可; 弹窗内选模式+目标 */}
+                          {canWrite && (
+                            <button
+                              onClick={() => {
+                                setTransferTarget({ name: entry.name, path: entryPath, isDir: entry.is_dir })
+                                setActionError('')
+                              }}
+                              className="whitespace-nowrap rounded border border-indigo-300 px-2 py-1 text-xs text-indigo-700 hover:bg-indigo-50"
+                              title="移动或复制到其他目录/共享"
+                            >
+                              移动/复制
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -653,6 +671,19 @@ export default function FilesPage() {
       {/* 多媒体预览弹窗(2026-12-11 新增) */}
       {preview && (
         <PreviewModal target={preview} onClose={() => setPreview(null)} />
+      )}
+
+      {/* 移动/复制弹窗(2026-12-16 新增) */}
+      {transferTarget && shareId && (
+        <MoveCopyModal
+          srcShareId={shareId}
+          srcName={transferTarget.name}
+          srcPath={transferTarget.path}
+          isDir={transferTarget.isDir}
+          csrfToken={csrfToken}
+          onClose={() => setTransferTarget(null)}
+          onDone={() => refresh()}
+        />
       )}
 
       {/* 删除二次确认弹窗 */}

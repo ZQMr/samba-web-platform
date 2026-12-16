@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +27,25 @@ var (
 	// ErrEmptyPath 空路径。
 	ErrEmptyPath = errors.New("empty path")
 )
+
+// notDirError 写路径父链上的组件已存在但不是目录(符号链接解析后仍非目录)。
+// 匹配语义(2026-12-16, 两个哨兵都要命中):
+//   - errors.Is(err, ErrNotDir)     → true  (handler 细分映射 400)
+//   - errors.Is(err, ErrPathEscape) → true  (旧调用方一律 403 的语义不变, fail-closed)
+// 实现: Is 方法匹配 ErrNotDir; Unwrap 返回 ErrPathEscape 供 errors.Is 继续下钻。
+type notDirError struct{ msg string }
+
+func (e *notDirError) Error() string  { return e.msg }
+func (e *notDirError) Is(t error) bool { return t == ErrNotDir }
+func (e *notDirError) Unwrap() error  { return ErrPathEscape }
+
+// ErrNotDir 包级哨兵: 父链组件不是目录。
+var ErrNotDir = errors.New("ancestor is not a directory")
+
+// NewNotDir 构造 "ancestor %q is not a directory" 错误。
+func NewNotDir(ancestor string) error {
+	return &notDirError{msg: "path escapes share root: ancestor " + strconv.Quote(ancestor) + " is not a directory"}
+}
 
 // ResolvePath 把用户相对路径 userPath 解析为 shareRoot 内的绝对路径。
 // shareRoot 必须是已 Clean 的绝对路径(调用方保证, 来自 DB mount_point)。

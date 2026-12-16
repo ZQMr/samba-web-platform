@@ -83,10 +83,12 @@ func ResolveWritePath(shareRoot, userPath string) (string, string, error) {
 			return "", "", fmt.Errorf("%w: ancestor %q escapes root (resolves to %q)", ErrPathEscape, cur, resolved)
 		}
 		if !fi.IsDir() {
-			// Lstat 拿到的是链接本身; 若解析后是目录则放行, 否则父级不是目录
+			// Lstat 拿到的是链接本身; 若解析后是目录则放行, 否则父级不是目录。
+			// ErrNotDir 是 ErrPathEscape 的包装(Unwrap→ErrPathEscape): 对只认
+			// ErrPathEscape 的旧调用方语义不变(fail-closed), handler 可细分映射 400。
 			rfi, err2 := os.Stat(resolved)
 			if err2 != nil || !rfi.IsDir() {
-				return "", "", fmt.Errorf("%w: ancestor %q is not a directory", ErrPathEscape, cur)
+				return "", "", NewNotDir(cur)
 			}
 		}
 		cur = resolved

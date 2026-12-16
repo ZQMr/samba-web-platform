@@ -50,6 +50,10 @@ func Open(path string) (*sql.DB, error) {
 	if err := migrate(db, "006"); err != nil {
 		return nil, err
 	}
+	// 007_transfer.sql 跨目录/跨共享移动与复制(2026-12-16): transfer_tasks
+	if err := migrate(db, "007"); err != nil {
+		return nil, err
+	}
 	return db, nil
 }
 

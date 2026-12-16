@@ -21,6 +21,10 @@ const ACTION_LABELS: Record<string, string> = {
   upload_chunk: '上传分片',
   upload_complete: '上传完成',
   upload_abort: '上传取消',
+  // 移动/复制(2026-12-16)
+  move: '移动',
+  transfer_copy: '复制',
+  transfer_move: '跨共享移动',
 }
 
 function actionLabel(action: string): string {
