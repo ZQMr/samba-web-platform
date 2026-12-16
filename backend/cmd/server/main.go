@@ -106,6 +106,11 @@ func main() {
 		accessRepoAdapter, guard, logger)
 	transferSvc.SetTransferAuditor(&transferAuditorAdapter{logger: auditLogger})
 
+	// 网页播放进度记忆/断点续播(2026-12-16): 按用户隔离的播放位置表
+	// playback_progress。权限读侧复用 AccessRepoAdapter.CanRead(只读用户
+	// 也可记进度); 路径安全/存在性在 ProgressService 内部走 fsafe 全链。
+	progressSvc := service.NewProgressService(bizDB, shareRepoAdapter, accessRepoAdapter)
+
 	// 认证 provider(可插拔)
 	provider, err := auth.NewProvider(cfg.Auth.Provider, userRepo, cfg.Auth.BcryptCost)
 	if err != nil {
@@ -130,6 +135,7 @@ func main() {
 		Writes:   writeSvc,
 		Trash:    trashSvc,
 		Transfers: transferSvc,
+		Progress:   progressSvc,
 		Uploads:  uploadSvc,
 		Audit:    auditLogger,
 		CSRFSec:  csrfSec,

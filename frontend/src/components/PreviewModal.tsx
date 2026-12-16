@@ -1,4 +1,5 @@
-// PreviewModal.tsx — 文件在线预览弹窗(2026-12-11 新增; 2026-12-16 换肤)。
+// PreviewModal.tsx — 文件在线预览弹窗(2026-12-11 新增; 2026-12-16 换肤;
+// 2026-12-16 新增网页播放进度记忆/断点续播)。
 //
 // 支持: 图片(<img>)、文本/代码(<pre> 严格 XSS 转义)、视频(<video controls>)、
 // 音频(<audio controls>)。src 一律指向带 Cookie 的正常下载接口
@@ -10,10 +11,20 @@
 //   - 大文本(>5MB)不内联(调用方已拦截, 这里再兜底一层);
 //   - 关闭弹窗时 revoke objectURL / 清空 src, 防内存泄漏与后台继续下载。
 //
+// 网页播放进度记忆(2026-12-16, 仅 video/audio):
+//   - 打开时 GET /api/shares/{id}/progress 读上次位置; loadedmetadata 后
+//     若 0 < position < duration-2 则跳转续播, 提示"已从上次 mm:ss 继续播放"
+//     + "从头播放"按钮(置 0 并保存 0);
+//   - timeupdate 节流保存(≥5s 一次); pause/弹窗关闭/组件卸载时再存一次
+//     (fetch keepalive); 播放到 ≥95% 视为播完, 保存 0(后端删行), 下次从头播;
+//   - 保存失败静默忽略(不打断播放, 不弹错误条);
+//   - 文本/图片预览不走进度逻辑; 本地播放 M3U 不追踪(不在范围)。
+//
 // 弹窗外壳统一走 components/Modal(size=lg): 三退路(✕/遮罩/ESC) +
 // max-h 内滚 + 375px w-full max-w-* 不溢出。
 
 import { useEffect, useRef, useState } from 'react'
+import { api } from '../lib/api'
 import { extOf, TEXT_PREVIEW_MAX } from '../lib/media'
 import Modal from './Modal'
 
@@ -30,11 +41,33 @@ export interface PreviewTarget {
   kind: 'video' | 'audio' | 'image' | 'text'
 }
 
+/** 进度保存节流间隔(毫秒): timeupdate 每 5s 最多发一次 PUT。 */
+const PROGRESS_SAVE_INTERVAL_MS = 5000
+/** 续播判定的结尾保护(秒): position 距 duration 不足 2s 视为接近结尾, 不跳。 */
+const RESUME_TAIL_GUARD_SEC = 2
+
+/** 秒 → mm:ss(≥1h 显示 h:mm:ss), 供"已从上次继续播放"提示。 */
+function fmtSec(s: number): string {
+  const t = Math.max(0, Math.floor(s))
+  const h = Math.floor(t / 3600)
+  const m = Math.floor((t % 3600) / 60)
+  const sec = t % 60
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
+  const ss = String(sec).padStart(2, '0')
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
 export default function PreviewModal({ target, onClose }: { target: PreviewTarget; onClose: () => void }) {
   const [text, setText] = useState<string | null>(null)
   const [loading, setLoading] = useState(target.kind === 'text')
   const [err, setErr] = useState('')
   const objectUrlRef = useRef<string>('')
+
+  // ---- 网页播放进度状态(仅 video/audio) ----
+  const isAv = target.kind === 'video' || target.kind === 'audio'
+  const mediaElRef = useRef<HTMLMediaElement | null>(null)
+  const [resumeFrom, setResumeFrom] = useState<number | null>(null) // 已续播的位置(提示用)
+  const progressRef = useRef({ position: 0, duration: 0, csrf: '', savedAt: 0, resumed: false, done: false })
 
   const downloadUrl = `/api/shares/${encodeURIComponent(target.shareId)}/download?path=${encodeURIComponent(target.path)}`
 
@@ -67,14 +100,128 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target.shareId, target.path, target.kind])
 
-  // 卸载/关闭时清理 objectURL(视频/音频用 blob 时)
+  // ---- 进度保存(节流 + keepalive; 失败静默) ----
+  const saveProgress = (force: boolean) => {
+    const st = progressRef.current
+    if (!isAv || st.done) return // 播完已重置, 不再保存
+    const now = Date.now()
+    if (!force && now - st.savedAt < PROGRESS_SAVE_INTERVAL_MS) return
+    if (st.position <= 0) return // 从未播动过, 不存
+    st.savedAt = now
+    const csrf = st.csrf
+    if (!csrf) return // CSRF 还没拿到(会话异常), 跳过本轮
+    api.progressPut(
+      target.shareId,
+      { path: target.path, position_sec: st.position, duration_sec: st.duration },
+      csrf,
+    ).catch(() => {
+      /* 静默忽略: 保存失败不打断播放 */
+    })
+  }
+
+  // ---- 打开时: 拉 CSRF token + 上次进度(仅 video/audio) ----
+  useEffect(() => {
+    if (!isAv) return
+    let cancelled = false
+    // CSRF token(PUT 需要); 拿不到则保存静默降级为不保存
+    api.csrf().then((r) => {
+      if (!cancelled) progressRef.current.csrf = r.token
+    }).catch(() => {})
+    // 上次进度
+    api.progressGet(target.shareId, target.path).then((p) => {
+      if (cancelled) return
+      progressRef.current.duration = p.duration_sec || 0
+      progressRef.current.position = p.position_sec || 0
+    }).catch(() => {
+      /* 读进度失败静默: 从头播 */
+    })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target.shareId, target.path, isAv])
+
+  // ---- loadedmetadata: 续播判定 + 挂媒体事件 ----
+  const handleLoadedMetadata = () => {
+    const el = mediaElRef.current
+    if (!el || !isAv) return
+    const st = progressRef.current
+    if (el.duration && Number.isFinite(el.duration)) st.duration = el.duration
+    const pos = st.position
+    // 0 < position < duration - 2 才续播(接近结尾不跳, 防直接跳完)
+    if (pos > 0 && (st.duration <= 0 || pos < st.duration - RESUME_TAIL_GUARD_SEC)) {
+      try {
+        el.currentTime = pos
+        st.resumed = true
+        setResumeFrom(pos)
+      } catch {
+        /* seek 失败(媒体未就绪等): 忽略, 从头播 */
+      }
+    }
+  }
+
+  // ---- timeupdate: 记录位置 + 节流保存 + 播完重置 ----
+  const handleTimeUpdate = () => {
+    const el = mediaElRef.current
+    if (!el || !isAv) return
+    const st = progressRef.current
+    st.position = el.currentTime
+    if (el.duration && Number.isFinite(el.duration) && el.duration > 0) {
+      st.duration = el.duration
+      // 播放到 ≥95% 视为播完: 保存 0(后端删行), 下次从头播
+      if (el.currentTime >= el.duration * 0.95 && !st.done) {
+        st.done = true
+        setResumeFrom(null)
+        const csrf = st.csrf
+        if (csrf) {
+          api.progressPut(target.shareId, { path: target.path, position_sec: 0, duration_sec: el.duration }, csrf)
+            .catch(() => {})
+        }
+        return
+      }
+    }
+    saveProgress(false)
+  }
+
+  // ---- pause / 弹窗关闭 / 卸载: 强制保存一次(keepalive 尽力) ----
+  const handlePause = () => saveProgress(true)
+
+  const handleClose = () => {
+    saveProgress(true)
+    onClose()
+  }
+
+  // ---- "从头播放"按钮: 置 0 并保存 0 ----
+  const playFromStart = () => {
+    const el = mediaElRef.current
+    const st = progressRef.current
+    st.position = 0
+    st.done = false
+    st.resumed = false
+    setResumeFrom(null)
+    if (el) {
+      try {
+        el.currentTime = 0
+      } catch {
+        /* ignore */
+      }
+    }
+    if (st.csrf) {
+      api.progressPut(target.shareId, { path: target.path, position_sec: 0, duration_sec: st.duration }, st.csrf)
+        .catch(() => {})
+    }
+  }
+
+  // 卸载/关闭时清理 objectURL(视频/音频用 blob 时) + 最后保存一次进度
   useEffect(() => {
     return () => {
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current)
         objectUrlRef.current = ''
       }
+      saveProgress(true)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const renderBody = () => {
@@ -90,16 +237,29 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
       case 'video':
         return (
           <video
+            ref={(el: HTMLVideoElement | null) => { mediaElRef.current = el }}
             src={downloadUrl}
             controls
             autoPlay
             className="mx-auto max-h-[70vh] w-full rounded bg-black"
+            onLoadedMetadata={handleLoadedMetadata}
+            onTimeUpdate={handleTimeUpdate}
+            onPause={handlePause}
           />
         )
       case 'audio':
         return (
           <div className="py-8">
-            <audio src={downloadUrl} controls autoPlay className="w-full" />
+            <audio
+              ref={(el: HTMLAudioElement | null) => { mediaElRef.current = el }}
+              src={downloadUrl}
+              controls
+              autoPlay
+              className="w-full"
+              onLoadedMetadata={handleLoadedMetadata}
+              onTimeUpdate={handleTimeUpdate}
+              onPause={handlePause}
+            />
           </div>
         )
       case 'text':
@@ -127,13 +287,27 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
           )}
         </span>
       }
-      onClose={onClose}
+      onClose={handleClose}
       size="lg"
     >
-      <div className="mb-3 flex justify-end">
+      <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+        {isAv && resumeFrom !== null && (
+          <>
+            <span className="text-xs opacity-70 whitespace-nowrap">
+              已从上次 {fmtSec(resumeFrom)} 继续播放
+            </span>
+            <button
+              type="button"
+              className="btn btn-xs whitespace-nowrap"
+              onClick={playFromStart}
+            >
+              从头播放
+            </button>
+          </>
+        )}
         <a
           href={downloadUrl}
-          className="btn btn-xs"
+          className="btn btn-xs whitespace-nowrap"
           download
         >
           下载

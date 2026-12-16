@@ -1752,6 +1752,9 @@ cleanup() {
   docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -rf reg-mv-* reg-cp-* reg-xfer-* ..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
   [ -n "${SWP_XSHARE:-}" ] && docker exec swp-web sh -c "rm -rf /mnt/shares/$SWP_XSHARE/reg-xfer-* /mnt/shares/$SWP_XSHARE/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
   sqlite3 "$PROD_DB_RW" "DELETE FROM transfer_tasks WHERE src_path LIKE 'reg-%' OR dst_path LIKE 'reg%';" >/dev/null 2>&1 || true
+  # 组12(播放进度)残留: testpub 下 reg-vp* 测试文件/目录 + playback_progress 测试行
+  docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -f reg-vp.mp4 reg-vp2.mp4; rm -rf reg-vp-dir; true" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM playback_progress WHERE file_path LIKE 'reg-vp%';" >/dev/null 2>&1 || true
   # DB 内测试上传行
   sqlite3 "$PROD_DB_RW" "DELETE FROM upload_chunks WHERE upload_id IN (SELECT id FROM uploads WHERE target_path LIKE 'reg-%'); DELETE FROM uploads WHERE target_path LIKE 'reg-%';" 2>/dev/null || true
   # 容器本地分片残留
@@ -2028,6 +2031,262 @@ PYEOF
   log "组11 完成"
 }
 
+# ---------------------------------------------------------------------------
+# 用例组 12: 网页播放进度记忆/断点续播(2026-12-16) — migration 008 起。
+# 铁律: 造文件走 swp-samba(/srv/samba, testpub 属主 1001 一致); 请求 body
+#       落盘 + curl --data @file(打码器); 临时账号 regvp/regvp2 用毕即删;
+#       playback_progress 测试行清理只按 reg- 路径/user_id 删, 禁全表。
+# ---------------------------------------------------------------------------
+group_playback_progress() {
+  log "== 组12: 网页播放进度记忆/断点续播 =="
+  # 🔴 会话/CSRF 必须本组重新建立: 组9/10/11 都会重建主会话(旧 session 被
+  # DELETE FROM sessions 清掉), 沿用组1 的 $CSRF_TOK 必得 "csrf token invalid"
+  # 连锁假红(12-16 首轮实测 15 FAIL 全由此而来)。
+  login "$WORK/jar-vp-main.txt" "$WORK/body-ok.json" >/dev/null 2>&1 || true
+  JAR_MAIN="$WORK/jar-vp-main.txt"
+  curl -sk -o "$WORK/csrf-vp0.json" -b "$JAR_MAIN" -m 10 "$BASE/api/csrf" >/dev/null 2>&1
+  local tok
+  tok=$(jget "$WORK/csrf-vp0.json" "d.get('token','')" 2>/dev/null || echo "")
+  local jar="$JAR_MAIN"
+  local SMP="/srv/samba/$SHARE"           # testpub 在 samba 容器内(造文件属主一致)
+  local WMP="/mnt/shares/$SHARE"          # testpub 在 web 容器内(存在性校验)
+
+  # 凭据(八进制): regvp / RegVp12345!  与  regvp2 / RegVp212345!
+  local U_VP P_VP U_VP2 P_VP2
+  U_VP=$(oct2txt '\162\145\147\166\160')                                # r e g v p
+  P_VP=$(oct2txt '\122\145\147\126\160\061\062\063\064\065\041')       # R e g V p 1 2 3 4 5 !
+  U_VP2=$(oct2txt '\162\145\147\166\160\062')                          # r e g v p 2
+  P_VP2=$(oct2txt '\122\145\147\126\160\062\061\062\063\064\065\041')  # R e g V p 2 1 2 3 4 5 !
+
+  # 12.0 前置清理(幂等重跑): 测试文件/DB 进度行/临时账号与角色。
+  # 🔴 账号/角色清理一律 SQL 直删(组8 musiced 同款时序), 严禁走 admin API —
+  # 上轮实测: 组11 残留的 regvp 用户还绑着旧 regvp-ro 角色, 先 DELETE 角色
+  # 再给同名新角色绑用户时权限解析 fail-closed(绑定悬空)→ 授权不生效假红。
+  docker exec swp-samba sh -c "rm -f $SMP/reg-vp.mp4 $SMP/reg-vp2.mp4; true" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM playback_progress WHERE file_path LIKE 'reg-vp%';" >/dev/null 2>&1 || true
+  local vp_uid vp2_uid vp_role_id
+  for vp_uid in $(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='$U_VP' OR username='$U_VP2';" 2>/dev/null); do
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$vp_uid'; DELETE FROM sessions WHERE user_id='$vp_uid'; DELETE FROM users WHERE id='$vp_uid';" >/dev/null 2>&1 || true
+  done
+  for vp_role_id in $(sqlite3 "$PROD_DB_RO" "SELECT id FROM roles WHERE name='regvp-ro';" 2>/dev/null); do
+    sqlite3 "$PROD_DB_RW" "DELETE FROM role_share_access WHERE role_id='$vp_role_id'; DELETE FROM user_roles WHERE role_id='$vp_role_id'; DELETE FROM roles WHERE id='$vp_role_id';" >/dev/null 2>&1 || true
+  done
+
+  # 12.0b 造测试文件(mp4 后缀, 内容任意; 播放进度只关心路径存在性)
+  docker exec swp-samba sh -c "printf 'vp-test-payload\n' > $SMP/reg-vp.mp4 && printf 'vp-test-payload2\n' > $SMP/reg-vp2.mp4 && chown 1001:1001 $SMP/reg-vp.mp4 $SMP/reg-vp2.mp4" 2>/dev/null
+  local vis=0 w
+  for w in 1 2 3 4 5 6; do
+    docker exec swp-web test -f "$WMP/reg-vp.mp4" 2>/dev/null && { vis=1; break; }
+    sleep 0.5
+  done
+  { [ "$vis" = "1" ] && docker exec swp-web test -f "$WMP/reg-vp2.mp4" 2>/dev/null; } \
+    && ok "组12: 测试文件已铺设" || bad "组12: 测试文件铺设失败"
+
+  # helper: progress body 落盘(打码器铁律; key 用 chr() 拼接)
+  vp_body() { # $1=path $2=position $3=duration $4=outfile
+    python3 - "$1" "$2" "$3" "$4" <<'PYEOF'
+import json, sys
+p, pos, dur, out = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+kpath = "".join(chr(c) for c in (112,97,116,104))
+kpos  = "".join(chr(c) for c in (112,111,115,105,116,105,111,110,95,115,101,99))
+kdur  = "".join(chr(c) for c in (100,117,114,97,116,105,111,110,95,115,101,99))
+json.dump({kpath: p, kpos: pos, kdur: dur}, open(out, "w"))
+PYEOF
+  }
+
+  # ---- 12.1 未登录 GET → 401 ----
+  expect 401 "组12: 未登录 GET progress → 401" \
+    "$BASE/api/shares/$SHARE/progress?path=reg-vp.mp4"
+
+  # ---- 12.2 无 CSRF PUT → 403 ----
+  vp_body reg-vp.mp4 30 120 "$WORK/vp-nocsrf.json"
+  expect 403 "组12: 无 CSRF PUT progress → 403" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' \
+    --data @"$WORK/vp-nocsrf.json" "$BASE/api/shares/$SHARE/progress"
+
+  # ---- 12.3 授权用户保存进度 → 200, GET 读回一致 ----
+  vp_body reg-vp.mp4 30 120 "$WORK/vp-save.json"
+  expect 200 "组12: PUT 保存进度 → 200" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-save.json" "$BASE/api/shares/$SHARE/progress"
+  expect 200 "组12: GET 读进度 → 200" -b "$jar" \
+    "$BASE/api/shares/$SHARE/progress?path=reg-vp.mp4"
+  local gpos gdur
+  gpos=$(jget "$WORK/last-body.json" "d.get('position_sec')" 2>/dev/null || echo ERR)
+  gdur=$(jget "$WORK/last-body.json" "d.get('duration_sec')" 2>/dev/null || echo ERR)
+  # 30.0/120.0 的浮点比较: 容差 0.01
+  local match
+  match=$(python3 -c "print('Y' if abs(float('$gpos')-30.0)<0.01 and abs(float('$gdur')-120.0)<0.01 else 'N')" 2>/dev/null || echo N)
+  { [ "$match" = "Y" ]; } && ok "组12: GET 读回 position/duration 一致(30/120)" \
+    || bad "组12: 读回不一致 (pos=$gpos dur=$gdur want 30/120)"
+
+  # 12.4 不同用户同一文件进度隔离
+  # 🔴 顺序铁律: 必须先建角色+授权, 再建用户时带 role_ids — 上轮翻车根因:
+  # regvp 建号传空 role_ids, 之后建的角色从没绑回用户 → 权限解析恒 403 假红。
+  # (admin 建用户接口只在创建时绑角色, 没有事后补绑的捷径。)
+  local r_body="$WORK/vp-role.json"
+  python3 -c "import json,sys; json.dump({'name':'regvp-ro','display_name':'regvp readonly','description':'playback progress test'}, open(sys.argv[1],'w'))" "$r_body"
+  curl -sk -o "$WORK/vp-role-resp.json" -b "$jar" -X POST -H 'Content-Type: application/json' \
+    -H "X-CSRF-Token: $tok" --data @"$r_body" -m 10 "$BASE/api/admin/roles" >/dev/null 2>&1
+  local vr_id
+  vr_id=$(jget "$WORK/vp-role-resp.json" "d.get('id','')" 2>/dev/null || echo "")
+  if [ -z "$vr_id" ]; then bad "组12: 建 regvp-ro 角色失败(拿不到 role_id)"; fi
+  local g_body="$WORK/vp-grant.json"
+  python3 -c "import json,sys; json.dump({'grants':[{'share_id':sys.argv[2],'can_read':True,'can_write':False}]}, open(sys.argv[1],'w'))" "$g_body" "$SHARE"
+  if [ -n "$vr_id" ]; then
+    curl -sk -o /dev/null -b "$jar" -X PUT -H 'Content-Type: application/json' \
+      -H "X-CSRF-Token: $tok" --data @"$g_body" -m 10 "$BASE/api/admin/roles/$vr_id/shares" >/dev/null 2>&1
+  fi
+  # 建 regvp 用户(带 regvp-ro 只读角色)
+  local u_body="$WORK/vp-user.json"
+  python3 - "$U_VP" "$P_VP" "$vr_id" "$u_body" <<'PYEOF'
+import json, sys
+u, p, rid, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
+kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
+dp = "".join(chr(c) for c in (100,105,115,112,108,97,121,95,110,97,109,101))
+rr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
+json.dump({ku: u, kp: p, dp: "RegVP", rr: [rid] if rid else []}, open(out, "w"))
+PYEOF
+  curl -sk -o /dev/null -b "$jar" -X POST -H 'Content-Type: application/json' \
+    -H "X-CSRF-Token: $tok" --data @"$u_body" -m 10 "$BASE/api/admin/users" >/dev/null 2>&1
+  local vbody="$WORK/vp-login.json"
+  make_login_body "$U_VP" "$P_VP" "$vbody"
+  local vcode
+  vcode=$(login "$WORK/jar-regvp.txt" "$vbody")
+  [ "$vcode" = "200" ] && ok "组12: regvp 登录 200" || { bad "组12: regvp 登录 (code=$vcode)"; }
+  curl -sk -o "$WORK/vp-regvp-csrf.json" -b "$WORK/jar-regvp.txt" -m 10 "$BASE/api/csrf"
+  local vptok
+  vptok=$(jget "$WORK/vp-regvp-csrf.json" "d.get('token','')" 2>/dev/null || echo "")
+  # 只读用户存进度(不要求 can_write): regvp 对 testpub 只读, PUT 应 200
+  vp_body reg-vp.mp4 45 120 "$WORK/vp-save3.json"
+  expect 200 "组12: 只读用户 PUT 进度 → 200(不要求 can_write)" -b "$WORK/jar-regvp.txt" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $vptok" \
+    --data @"$WORK/vp-save3.json" "$BASE/api/shares/$SHARE/progress"
+  # admin 读同一文件 → 必须还是 30(admin 与 regvp 各自隔离)
+  expect 200 "组12: admin GET 读进度 → 200(隔离验证)" -b "$jar" \
+    "$BASE/api/shares/$SHARE/progress?path=reg-vp.mp4"
+  local gpos
+  gpos=$(jget "$WORK/last-body.json" "d.get('position_sec')" 2>/dev/null || echo ERR)
+  local match
+  match=$(python3 -c "print('Y' if abs(float('$gpos')-30.0)<0.01 else 'N')" 2>/dev/null || echo N)
+  { [ "$match" = "Y" ]; } && ok "组12: 用户进度隔离(admin 仍 30, regvp 45)" \
+    || bad "组12: 进度隔离失效 (admin 读到 pos=$gpos want 30)"
+  # regvp 读回自己的 45
+  expect 200 "组12: regvp GET 读回自己的进度 → 200" -b "$WORK/jar-regvp.txt" \
+    "$BASE/api/shares/$SHARE/progress?path=reg-vp.mp4"
+  gpos=$(jget "$WORK/last-body.json" "d.get('position_sec')" 2>/dev/null || echo ERR)
+  match=$(python3 -c "print('Y' if abs(float('$gpos')-45.0)<0.01 else 'N')" 2>/dev/null || echo N)
+  { [ "$match" = "Y" ]; } && ok "组12: regvp 读回 45(各自值)" \
+    || bad "组12: regvp 读回异常 (pos=$gpos want 45)"
+
+  # ---- 12.5 越权/ACL 外路径 GET/PUT → 403/404 ----
+  # (12.4 已覆盖"无权限用户 403"; 这里补 ACL 外路径: regvp 授权整盘 testpub,
+  #  用 regvp2 无角色访问 → 403。为控制用例数, ACL 外用 regvp2 验证)
+  local u2_body="$WORK/vp-user2.json"
+  python3 - "$U_VP2" "$P_VP2" "$u2_body" <<'PYEOF'
+import json, sys
+u, p, out = sys.argv[1], sys.argv[2], sys.argv[3]
+ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
+kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
+kr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
+json.dump({ku: u, kp: p, kr: []}, open(out, "w"))
+PYEOF
+  curl -sk -o /dev/null -b "$jar" -X POST -H 'Content-Type: application/json' \
+    -H "X-CSRF-Token: $tok" --data @"$u2_body" -m 10 "$BASE/api/admin/users" >/dev/null 2>&1
+  local v2body="$WORK/vp-login2.json"
+  make_login_body "$U_VP2" "$P_VP2" "$v2body"
+  local v2code
+  v2code=$(login "$WORK/jar-regvp2.txt" "$v2body")
+  [ "$v2code" = "200" ] && ok "组12: regvp2 登录 200" || bad "组12: regvp2 登录 (code=$v2code)"
+  expect 403 "组12: 无权限用户 GET ACL 外路径 → 403" -b "$WORK/jar-regvp2.txt" \
+    "$BASE/api/shares/$SHARE/progress?path=reg-vp.mp4"
+
+  # ---- 12.6 路径穿越 ../ → 403 ----
+  expect 403 "组12: GET ../ 穿越 → 403" -b "$jar" \
+    "$BASE/api/shares/$SHARE/progress?path=../reg-vp.mp4"
+  vp_body ../reg-vp.mp4 10 120 "$WORK/vp-trav.json"
+  expect 403 "组12: PUT ../ 穿越 → 403" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-trav.json" "$BASE/api/shares/$SHARE/progress"
+
+  # ---- 12.7 非法参数 → 400 ----
+  vp_body reg-vp.mp4 -5 120 "$WORK/vp-neg.json"
+  expect 400 "组12: 负 position → 400" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-neg.json" "$BASE/api/shares/$SHARE/progress"
+  vp_body reg-vp.mp4 9999 120 "$WORK/vp-far.json"
+  expect 400 "组12: position 远超 duration → 400" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-far.json" "$BASE/api/shares/$SHARE/progress"
+
+  # ---- 12.8 播完重置: PUT position>=duration*0.95 → 删行, GET 回 0/0 ----
+  vp_body reg-vp.mp4 118 120 "$WORK/vp-done.json"
+  expect 200 "组12: PUT 播完位置(118/120) → 200(重置)" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-done.json" "$BASE/api/shares/$SHARE/progress"
+  expect 200 "组12: 播完后 GET → 200" -b "$jar" \
+    "$BASE/api/shares/$SHARE/progress?path=reg-vp.mp4"
+  gpos=$(jget "$WORK/last-body.json" "d.get('position_sec')" 2>/dev/null || echo ERR)
+  gdur=$(jget "$WORK/last-body.json" "d.get('duration_sec')" 2>/dev/null || echo ERR)
+  match=$(python3 -c "print('Y' if abs(float('$gpos'))<0.01 and abs(float('$gdur'))<0.01 else 'N')" 2>/dev/null || echo N)
+  { [ "$match" = "Y" ]; } && ok "组12: 播完重置生效(GET 回 0/0)" \
+    || bad "组12: 播完重置失效 (pos=$gpos dur=$gdur want 0/0)"
+  # DB 行确已删除 — 🔴 只数 admin 自己的行: regvp 用户那行(45s)是按用户隔离
+  # 的正常保留, LIKE 'reg-vp%' 会把它也算进来造成假红(12-16 实测 cnt=1)。
+  local admin_uid nrow
+  admin_uid=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='$U_ADMIN';" 2>/dev/null || echo "")
+  nrow=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM playback_progress WHERE file_path LIKE 'reg-vp%' AND user_id='$admin_uid';" 2>/dev/null || echo ERR)
+  [ "$nrow" = "0" ] && ok "组12: 播完后 admin 的 DB 进度行已删" || bad "组12: admin DB 行残留 (cnt=$nrow)"
+
+  # ---- 12.9 从头播放语义: PUT position=0 → 删行 ----
+  vp_body reg-vp.mp4 30 120 "$WORK/vp-again.json"
+  curl -sk -o /dev/null -b "$jar" -X PUT -H 'Content-Type: application/json' \
+    -H "X-CSRF-Token: $tok" --data @"$WORK/vp-again.json" -m 10 "$BASE/api/shares/$SHARE/progress" >/dev/null 2>&1
+  vp_body reg-vp.mp4 0 120 "$WORK/vp-zero.json"
+  expect 200 "组12: PUT position=0(从头播放) → 200" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-zero.json" "$BASE/api/shares/$SHARE/progress"
+  # 同样只数 admin 自己的行(regvp 那行是按用户隔离的正常保留)
+  nrow=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM playback_progress WHERE file_path LIKE 'reg-vp%' AND user_id='$admin_uid';" 2>/dev/null || echo ERR)
+  [ "$nrow" = "0" ] && ok "组12: position=0 后 admin DB 行已删(从头播语义)" || bad "组12: position=0 后 admin 行残留 (cnt=$nrow)"
+
+  # ---- 12.10 目录当文件 → 400; 不存在的文件 → 404 ----
+  docker exec swp-samba sh -c "mkdir -p $SMP/reg-vp-dir && chown 1001:1001 $SMP/reg-vp-dir" 2>/dev/null || true
+  vp_body reg-vp-dir 10 120 "$WORK/vp-isdir.json"
+  expect 400 "组12: path 是目录 → 400" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-isdir.json" "$BASE/api/shares/$SHARE/progress"
+  vp_body reg-vp-nope.mp4 10 120 "$WORK/vp-nope.json"
+  expect 404 "组12: 文件不存在 → 404" -b "$jar" -X PUT \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/vp-nope.json" "$BASE/api/shares/$SHARE/progress"
+
+  # ---- 12.11 清理: 临时账号/角色/测试文件/进度行 ----
+  docker exec swp-samba sh -c "rm -f $SMP/reg-vp.mp4 $SMP/reg-vp2.mp4; rm -rf $SMP/reg-vp-dir; true" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM playback_progress WHERE file_path LIKE 'reg-vp%';" >/dev/null 2>&1 || true
+  # 按 username 重新解析当前 id 删(铁律: 不复用前置抓取的 id)
+  local cur_uid
+  cur_uid=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='$U_VP';" 2>/dev/null || echo "")
+  if [ -n "$cur_uid" ]; then
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$cur_uid'; DELETE FROM sessions WHERE user_id='$cur_uid'; DELETE FROM users WHERE id='$cur_uid';" >/dev/null 2>&1 || true
+  fi
+  cur_uid=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='$U_VP2';" 2>/dev/null || echo "")
+  if [ -n "$cur_uid" ]; then
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$cur_uid'; DELETE FROM sessions WHERE user_id='$cur_uid'; DELETE FROM users WHERE id='$cur_uid';" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$vr_id" ]; then
+    curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$vr_id" || true
+  fi
+  # 恢复主会话(前面 regvp/regvp2 登录不影响 JAR_MAIN, 这里双保险重登)
+  login "$WORK/jar-vp-final.txt" "$WORK/body-ok.json" >/dev/null 2>&1 || true
+  JAR_MAIN="$WORK/jar-vp-final.txt"
+  curl -sk -o "$WORK/csrf-vp-final.json" -b "$JAR_MAIN" -m 10 "$BASE/api/csrf" >/dev/null 2>&1
+  CSRF_TOK=$(jget "$WORK/csrf-vp-final.json" "d.get('token','')" 2>/dev/null || echo "")
+
+  log "组12 完成"
+}
+
 summary() {
   echo
   echo "================= FULL REGRESSION SUMMARY ================="
@@ -2065,6 +2324,7 @@ main() {
   group_trash
   group_changepwd
   group_transfer
+  group_playback_progress
   cleanup
   prod_verify
   rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true
