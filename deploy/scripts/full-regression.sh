@@ -96,7 +96,7 @@ build_up() {
 # ---------------------------------------------------------------------------
 # 外部真实共享清单(可选): "id|显示名|别名|挂载路径;..." 分号分隔。
 # 开源默认值指向示例共享名; 部署者可用环境变量 SWP_EXTRA_SHARES 覆盖。
-SWP_EXTRA_SHARES="${SWP_EXTRA_SHARES:-backup-hdd|备份盘(Backup-HDD)|Backup-HDD|/mnt/shares/backup-hdd;st-hdd|ST盘(ST-HDD)|ST-HDD|/mnt/shares/st-hdd;wd-2t|WD-2T盘|WD-2T|/mnt/shares/wd-2t;local-fnos|NAS Local-Fnos|Local-Fnos|/mnt/shares/local-fnos;game|NAS GAME|GAME|/mnt/shares/game}"
+SWP_EXTRA_SHARES="${SWP_EXTRA_SHARES:-backup-hdd|备份盘(Backup-HDD)|Backup-HDD|/mnt/shares/backup-hdd;st-hdd|ST盘(ST-HDD)|ST-HDD|/mnt/shares/st-hdd;wd-2t|WD-2T盘|WD-2T|/mnt/shares/wd-2t;local-fnos|NAS Local-Fnos|Local-Fnos|/mnt/shares/local-fnos;game|NAS GAME|GAME|/mnt/shares/game;old-sx|旧盘(OLD-SX)|OLD-SX|/mnt/shares/old-sx}"
 
 ensure_admin() {
   # 修复(2026-12-09): ensure_admin 只负责"账号存在 + 授权齐全 + 真实共享在册",

@@ -16,7 +16,10 @@ interface Props {
 // 共享容量进度条: 总/已用/剩余 + 百分比色条(绿<70% 黄<90% 红>=90%)
 export default function CapacityBar({ usage, compact }: Props) {
   if (!usage || usage.total_bytes <= 0) return null
-  const pct = Math.round((usage.used_bytes / usage.total_bytes) * 100)
+  // review 修复(2026-12-16): pct 钳制到 0~100 — used>total(底层统计异常)时
+  // 进度条不再超 100%, 百分比不再显示 (105%) 这类越界值。
+  const rawPct = (usage.used_bytes / usage.total_bytes) * 100
+  const pct = Math.min(100, Math.max(0, Math.round(rawPct)))
   const color = pct >= 90 ? 'bg-red-500' : pct >= 70 ? 'bg-yellow-500' : 'bg-green-500'
   const textColor = pct >= 90 ? 'text-red-600' : pct >= 70 ? 'text-yellow-600' : 'text-gray-500'
 

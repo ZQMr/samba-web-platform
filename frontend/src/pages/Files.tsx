@@ -286,10 +286,12 @@ export default function FilesPage() {
       setConfirmRecursive(false)
     })
 
+  // review 修复(2026-12-16): 原实现单位表只到 GB 且无 NaN/0 防护 —
+  // 1TB 文件显示成 "1024.0 GB", size 异常时显示 "NaN GB"。
   const formatSize = (bytes: number) => {
-    if (bytes === 0) return '-'
-    const units = ['B', 'KB', 'MB', 'GB']
-    const i = Math.floor(Math.log(bytes) / Math.log(1024))
+    if (!Number.isFinite(bytes) || bytes <= 0) return '-'
+    const units = ['B', 'KB', 'MB', 'GB', 'TB']
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
     return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + units[i]
   }
 
@@ -659,7 +661,7 @@ export default function FilesPage() {
           <div className="w-full max-w-sm rounded-lg bg-white p-6 shadow-xl">
             <h3 className="mb-2 text-lg font-bold">确认删除</h3>
             <p className="mb-4 text-sm text-gray-600">
-              确定要删除 <span className="font-mono font-medium">{confirmState.path}</span> 吗？
+              确定要删除 <span className="break-all font-mono font-medium">{confirmState.path}</span> 吗？
               <span className="mt-1 block text-xs text-gray-500">将移入回收站（保留 30 天，可在回收站页面恢复）。</span>
               {confirmState.kind === 'delete-dir' && !confirmRecursive && (
                 <span className="mt-1 block text-xs text-gray-500">目录必须为空才能删除；非空目录请勾选递归删除。</span>

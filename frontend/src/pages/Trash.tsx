@@ -66,10 +66,11 @@ export default function TrashPage() {
     }
   }
 
+  // review 修复(2026-12-16): 与 Files.tsx 同款 — 补 TB 单位 + NaN/0 防护。
   const formatSize = (bytes: number) => {
-    if (bytes === 0) return '-'
-    const units = ['B', 'KB', 'MB', 'GB']
-    const i = Math.floor(Math.log(bytes) / Math.log(1024))
+    if (!Number.isFinite(bytes) || bytes <= 0) return '-'
+    const units = ['B', 'KB', 'MB', 'GB', 'TB']
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
     return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + units[i]
   }
 

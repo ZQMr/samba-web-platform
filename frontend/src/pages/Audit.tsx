@@ -109,7 +109,7 @@ export default function AuditPage() {
         )}
         {!loading && !error && events.length > 0 && (
           <div className="overflow-x-auto rounded-lg bg-white shadow-sm">
-            <table className="min-w-full divide-y divide-gray-200 text-sm">
+            <table className="w-full min-w-[640px] divide-y divide-gray-200 text-sm">
               <thead className="bg-gray-50">
                 <tr>
                   <th className="px-4 py-2 text-left font-medium text-gray-500">时间</th>
