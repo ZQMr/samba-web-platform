@@ -44,6 +44,8 @@ type API struct {
 	Trash      *service.TrashService
 	// Transfers 移动/复制服务(2026-12-16): 同共享移动同步 + 复制/跨共享异步任务。
 	Transfers  *service.TransferService
+	// Progress 网页播放进度记忆/断点续播(2026-12-16): 按用户隔离的播放位置。
+	Progress   *service.ProgressService
 	Roles      *repository.RoleRepo
 	RoleAccess *repository.RoleAccessRepo
 	UserRoles  *repository.UserRoleRepo
@@ -74,6 +76,12 @@ func (a *API) Register(mux *http.ServeMux) {
 	authed.HandleFunc("GET /api/shares/usage", a.sharesUsage)
 	authed.HandleFunc("GET /api/shares/{id}/files", a.files)
 	authed.HandleFunc("GET /api/shares/{id}/stream-token", a.streamToken)
+	// 网页播放进度记忆/断点续播(2026-12-16): GET 读进度(只读)/ PUT 存进度
+	// (CSRF 强制)/ DELETE 清进度。权限校验在 service 层(RBAC 读权限即可,
+	// 只读用户也可记进度); 高频写入不写审计日志。
+	authed.HandleFunc("GET /api/shares/{id}/progress", a.progressGet)
+	authed.HandleFunc("PUT /api/shares/{id}/progress", a.progressPut)
+	authed.HandleFunc("DELETE /api/shares/{id}/progress", a.progressDelete)
 	// 回收站(Soft Delete, 2026-12-12): 列表/恢复/彻底删除。
 	// 后端强制可见性校验(本人或 admin), 越权统一 404; 前端隐藏入口只是 UX。
 	authed.HandleFunc("GET /api/trash", a.trashList)

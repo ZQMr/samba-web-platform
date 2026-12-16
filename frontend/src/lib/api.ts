@@ -97,6 +97,12 @@ export interface TrashItem {
   is_dir: boolean
 }
 
+// 网页播放进度(断点续播, 2026-12-16)
+export interface PlaybackProgress {
+  position_sec: number
+  duration_sec: number
+}
+
 // 移动/复制异步任务(2026-12-16)
 export interface TransferTask {
   id: string
@@ -234,6 +240,27 @@ export const api = {
   streamToken: (shareId: string, path: string) =>
     request<{ token: string; expires_at: string; url: string }>(
       `/api/shares/${shareId}/stream-token?path=${encodeURIComponent(path)}`,
+    ),
+
+  // ---- 网页播放进度记忆/断点续播(2026-12-16) ----
+  // GET 读进度(无记录返回 0/0); PUT 存进度(带 CSRF); DELETE 清进度。
+  // 只服务网页 <video>/<audio> 播放; 本地播放 M3U / 下载不追踪。
+  progressGet: (shareId: string, path: string) =>
+    request<PlaybackProgress>(
+      `/api/shares/${encodeURIComponent(shareId)}/progress?path=${encodeURIComponent(path)}`,
+    ),
+
+  progressPut: (shareId: string, body: { path: string; position_sec: number; duration_sec: number }, csrfToken: string) =>
+    request<{ status: string }>(`/api/shares/${encodeURIComponent(shareId)}/progress`, {
+      method: 'PUT',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify(body),
+    }),
+
+  progressDelete: (shareId: string, path: string, csrfToken: string) =>
+    request<{ status: string }>(
+      `/api/shares/${encodeURIComponent(shareId)}/progress?path=${encodeURIComponent(path)}`,
+      { method: 'DELETE', headers: { 'X-CSRF-Token': csrfToken } },
     ),
 
   audit: (limit = 100) => request<{ events: AuditEvent[] }>(`/api/audit?limit=${limit}`),

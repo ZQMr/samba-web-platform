@@ -54,6 +54,10 @@ func Open(path string) (*sql.DB, error) {
 	if err := migrate(db, "007"); err != nil {
 		return nil, err
 	}
+	// 008_playback_progress.sql 网页播放进度记忆/断点续播(2026-12-16): playback_progress
+	if err := migrate(db, "008"); err != nil {
+		return nil, err
+	}
 	return db, nil
 }
 
