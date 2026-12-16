@@ -75,7 +75,10 @@ services:
     environment:
       # 敏感项: 生产用 docker secret 或 .env(不提交 git); 缺失时 compose 直接报错
       - SAMBAWEB_DB_DSN=/app/data/sambaweb.db
-      - SAMBAWEB_COOKIE_SECRET=${SAMBAWEB_COOKIE_SECRET:?set SAMBAWEB_COOKIE_SECRET in deploy/.env, see .env.example}
+      - SAMBAWEB_COOKIE_SECRET=${SAMBAWEB_COOKIE_SECRET:-}
+      # 会话 cookie 的 Secure 标志(2026-12-16 P0 阶段D): 生产走 HTTPS 反代时
+      # 在 .env 设 SAMBAWEB_COOKIE_SECURE=true 防明文泄漏; 不设=保持默认 false。
+      - SAMBAWEB_COOKIE_SECURE=${SAMBAWEB_COOKIE_SECURE:-}
       - SAMBAWEB_MOUNT_BASE=/mnt/shares
       # mount-shares.sh 参数
       - SAMBA_SERVER=samba

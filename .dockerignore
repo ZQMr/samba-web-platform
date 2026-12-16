@@ -1,0 +1,51 @@
+# Docker build context 排除清单 (build context = 仓库根, 见 deploy/Dockerfile)
+# 目的: ① build context 不再携带敏感文件(凭据/.env/数据库/备份)
+#       ② 排除大目录(node_modules/dist/.git)缩短 context 传输
+# 注意: Dockerfile 实际 COPY 的只有 frontend/(源码+package*.json)、backend/(go 源码)、
+#       deploy/scripts/mount-shares.sh、backend/config.example.yaml — 下面排除的
+#       都是 COPY 用不到的东西, 排除后构建产物不变。
+
+# 版本控制
+.git
+.gitignore
+
+# 前端依赖与构建产物(构建阶段 npm install 重新生成)
+frontend/node_modules
+node_modules
+frontend/dist
+dist
+
+# 敏感文件 — 严禁进 build context
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+credentials*
+**/credentials
+**/credentials-*
+!**/credentials.example
+*.db
+*.db-wal
+*.db-shm
+**/*.db
+
+# 历史备份化石(*.bak / *.bak-* / *~)
+*.bak
+*.bak-*
+**/*.bak
+**/*.bak-*
+*~
+
+# 运行时数据 / 日志
+data/
+**/data/
+logs/
+**/logs/
+deploy/samba/data
+
+# 构建残留
+*.exe
+backend/server
+__pycache__
+.DS_Store

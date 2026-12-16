@@ -146,6 +146,18 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("SAMBAWEB_AUDIT_DB"); v != "" {
 		cfg.Audit.DBPath = v
 	}
+	if v := os.Getenv("SAMBAWEB_COOKIE_SECURE"); v != "" {
+		// 2026-12-16 P0 阶段D: cookie Secure 标志支持 env 覆盖。
+		// 取值: 1/true/yes/on = 开启, 0/false/no/off = 关闭, 其余值忽略(保持 yaml/默认)。
+		// 生产走 HTTPS 时建议开启(防会话 cookie 经明文 HTTP 泄漏);
+		// 默认保持现状(false), 不影响既有部署。
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "on":
+			cfg.Auth.CookieSecure = true
+		case "0", "false", "no", "off":
+			cfg.Auth.CookieSecure = false
+		}
+	}
 	if v := os.Getenv("SAMBAWEB_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
 	}

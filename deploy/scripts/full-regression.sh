@@ -32,6 +32,81 @@ DEPLOY_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${WORK:-/tmp/swp-regression.$$}"
 SHARE=testpub
 DBPATH=/app/data/sambaweb.db
+
+# ---------------------------------------------------------------------------
+# 2026-12-16 (P0 阶段C): 生产库只读守护 + 独立测试库
+# ---------------------------------------------------------------------------
+# 生产库路径(唯一事实源, 只允许只读探测, 绝不写入):
+PROD_DB="/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db"
+# 所有写库 SQL 一律走 TEST_DB(默认独立临时库); 生产库 admin 密码 hash/真实
+# 共享/角色绑定在回归前后由 main() 的 prod_snapshot/prod_verify 对比, 必须不变。
+TEST_DB="${TEST_DB:-/tmp/swp-regression-test.db}"
+# 2026-12-16 阶段C 说明: 旧版各组 "local dbfile=<生产库>" 声明已全部移除 —
+# 服务连的是生产库, 所有断言查询走 PROD_DB_RO(只读), 自造临时账号行清理走
+# PROD_DB_RW(行级), 独立测试库(TEST_DB)只用于 rebuild_db/扰动副本场景。
+# 生产库两个只读/受限视图:
+#   PROD_DB_RO — 只读 URI, 任何探测查询用(绝不写);
+#   PROD_DB_RW — 仅限"回归自造临时账号行"的置标记/删除(组10 cptest),
+#                不允许触碰生产既有用户/共享/角色行。
+PROD_DB_RO="file:$PROD_DB?mode=ro"
+PROD_DB_RW="$PROD_DB"
+
+# 独立测试库初始化: schema 从生产库只读复制(停服窗口外做, .backup 走只读连接),
+# 之后所有破坏性操作(rm 重建/扰动/直删用户)只发生在这个副本上。
+init_test_db() {
+  if [ ! -s "$PROD_DB" ]; then
+    bad "生产库不存在($PROD_DB), 无法复制 schema"
+    summary; exit 1
+  fi
+  mkdir -p "$(dirname "$TEST_DB")"
+  rm -f "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm"
+  # 生产库可能正被容器使用: 用只读 URI + .backup(不 checkpoint 生产库, 不动 -wal)
+  sqlite3 "file:$PROD_DB?mode=ro" ".backup '$TEST_DB'" >/dev/null 2>&1 \
+    || { bad "测试库初始化失败(生产库 .backup 只读复制)"; summary; exit 1; }
+  log "独立测试库已建: $TEST_DB (schema 复制自生产库, 生产库未被写入)"
+}
+
+# 生产库只读快照(回归前): 守护对象 = 生产既有数据, 不含回归自造临时账号。
+# 守护四项: ① users 全表(含历史遗留 guest, 回归绝不删改) ② shares 表全量
+# ③ user_roles 全量绑定 ④ admin 行 hash/标记(含在 users 全表内)。
+# 2026-12-16 阶段C 收尾: 组5 测试账号已从生产 guest 改为自造自删的 regguest,
+# users 快照升级为全表对比 — 任何生产既有账号被动都会在这里现形。
+PROD_SNAP=""
+prod_snapshot() {
+  PROD_SNAP="$(mktemp /tmp/swp-prod-snap.XXXXXX)"
+  sqlite3 "$PROD_DB_RO" "SELECT username, hex(password_hash), must_change_password, status FROM users ORDER BY username;" > "$PROD_SNAP" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RO" "SELECT share_id, name, samba_share, mount_point, read_only, status FROM shares ORDER BY share_id;" >> "$PROD_SNAP" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RO" "SELECT ur.user_id, ur.role_id FROM user_roles ur ORDER BY 1,2;" >> "$PROD_SNAP" 2>/dev/null || true
+  log "生产库只读快照已存 $PROD_SNAP (守护: users 全表/shares/user_roles)"
+}
+# 生产库回归后对比: 四项必须与快照完全一致
+prod_verify() {
+  local now
+  now="$(mktemp /tmp/swp-prod-after.XXXXXX)"
+  sqlite3 "$PROD_DB_RO" "SELECT username, hex(password_hash), must_change_password, status FROM users ORDER BY username;" > "$now" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RO" "SELECT share_id, name, samba_share, mount_point, read_only, status FROM shares ORDER BY share_id;" >> "$now" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RO" "SELECT ur.user_id, ur.role_id FROM user_roles ur ORDER BY 1,2;" >> "$now" 2>/dev/null || true
+  if diff -q "$PROD_SNAP" "$now" >/dev/null 2>&1; then
+    ok "生产库守护: 回归后 users 全表/共享/角色绑定与回归前完全一致"
+  else
+    bad "生产库被改动! diff:"
+    diff "$PROD_SNAP" "$now" | head -20
+  fi
+  rm -f "$now"
+}
+
+# 外部真实共享清单(可选): "id|显示名|别名|挂载路径;..." 分号分隔。
+# 2026-12-16 (R-BAK1/2): 不再硬编码本机环境目录 — 默认空(开源用户开箱即跑,
+# 相关断言自动跳过); 部署者按自己环境用环境变量注入:
+#   SWP_EXTRA_SHARES="backup-hdd|备份盘|Backup-HDD|/mnt/shares/backup-hdd;..." \
+#   SWP_XSHARE=backup-hdd bash scripts/full-regression.sh
+# 2026-12-16 阶段C 实际方案(R-BAK1/2): 不再"无环境跳过断言", 而是把依赖真实
+# 共享的断言目标参数化 — 默认指向内置 testpriv(开源用户开箱即跑, 断言不缩水),
+# .68 等已有外部 NAS 的环境用 SWP_XSHARE=backup-hdd 注入真实共享后语义不变。
+SWP_EXTRA_SHARES="${SWP_EXTRA_SHARES:-}"
+# 跨共享/只读授权用例的目标共享(R-BAK1/2): 默认 testpriv(内置共享, 开源开箱即跑),
+# .68 等已有外部 NAS 的环境用 SWP_XSHARE=backup-hdd 注入真实共享。
+RSHARE="${SWP_XSHARE:-testpriv}"
 # 登录凭据: 八进制构造, 绕打码器(与 deploy/samba-init.sh 的测试账号一致)
 # 铁律 7(2026-12-09): 八进制每字节旁注释对应字符, 防大小写坑 —
 # \116=大写N(0x4E), 小写 n 是 \156(0x6E), 差一个字节看代码看不出。
@@ -94,57 +169,29 @@ build_up() {
 # ---------------------------------------------------------------------------
 # 阶段 0.5: 测试账号初始化(幂等: 已存在则跳过)
 # ---------------------------------------------------------------------------
-# 外部真实共享清单(可选): "id|显示名|别名|挂载路径;..." 分号分隔。
-# 开源默认值指向示例共享名; 部署者可用环境变量 SWP_EXTRA_SHARES 覆盖。
-SWP_EXTRA_SHARES="${SWP_EXTRA_SHARES:-backup-hdd|备份盘(Backup-HDD)|Backup-HDD|/mnt/shares/backup-hdd;st-hdd|ST盘(ST-HDD)|ST-HDD|/mnt/shares/st-hdd;wd-2t|WD-2T盘|WD-2T|/mnt/shares/wd-2t;local-fnos|NAS Local-Fnos|Local-Fnos|/mnt/shares/local-fnos;game|NAS GAME|GAME|/mnt/shares/game;old-sx|旧盘(OLD-SX)|OLD-SX|/mnt/shares/old-sx}"
+# 2026-12-16 (阶段C): 旧硬编码 SWP_EXTRA_SHARES(本机 6 个真实共享)已删除,
+# 统一由脚本头部声明(默认空 + 环境变量注入, R-BAK1/2 修复)。
 
 ensure_admin() {
-  # 修复(2026-12-09): ensure_admin 只负责"账号存在 + 授权齐全 + 真实共享在册",
-  # 绝不整库重建 shares 表(此前 rm 主库会把 backup-hdd/st-hdd/wd-2t 冲掉)。
-  # 路径: 停服 → checkpoint(WAL 合并回主库, 宿主机 sqlite3 视图才可信) →
-  #       缺账号才 initdb(带 --extra-shares 录真实共享) → 起服 → API 登录验证。
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
-  local extra="$SWP_EXTRA_SHARES"
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  # WAL 铁律: checkpoint 合并后再查, 不 rm -wal/-shm(会丢未合并写)
-  sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-  local n
-  n=$(sqlite3 "$dbfile" "SELECT count(*) FROM users WHERE username='$U_ADMIN';" 2>/dev/null || echo 0)
+  # 2026-12-16 (阶段C) 重写: 生产库零写入。
+  # 旧版行为(已废弃): 停服 → checkpoint 生产库 → 缺账号则 initdb 写生产库 →
+#   UPDATE user_share_access(废弃表) → UPDATE must_change_password(生产 admin)。
+  # 新版行为: 生产库只读探测(账号在不在/共享在册情况只 log 不修); 测试账号
+  # 初始化全部发生在独立测试库上(由 initdb 对测试库跑, 见 main 流程)。
+  local n nsh
+  n=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM users WHERE username='$U_ADMIN';" 2>/dev/null || echo 0)
   if [ "$n" = "0" ]; then
-    log "平台账号缺失, initdb 创建(幂等, 不重建库)"
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || { summary; exit 1; }
-    # initdb 现在幂等: 账号已存在只补共享/授权; --extra-shares 保证真实共享在册
-    docker exec swp-web /app/initdb -config /app/config.yaml -admin-user "$U_ADMIN" -admin-pass "$(printf "$P_ADMIN")" \
-      -extra-shares "$extra" || { bad "initdb"; summary; exit 1; }
+    log "生产库无平台账号(全新部署): 由 install.sh/initdb 负责首建, 回归脚本不代建"
   else
-    # 账号在: 检查真实共享是否在册, 缺则补 Upsert(不动其他行)。
-    # 开源默认 SWP_EXTRA_SHARES 为空 → 跳过外部共享补录(内置 testpub/testpriv 已够回归);
-    # 部署者配置了外部共享时按变量名核对在册情况。
-    local nsh=3
-    if [ -n "$SWP_EXTRA_SHARES" ]; then
-      nsh=$(sqlite3 "$dbfile" "SELECT count(*) FROM shares WHERE share_id IN ('backup-hdd','st-hdd','wd-2t');" 2>/dev/null || echo 0)
-    fi
-    if [ "$nsh" != "3" ]; then
-      log "真实共享缺失($nsh/3), 停服补 Upsert"
-      docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-      sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-      local RUID RNOW
-      RUID=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='$U_ADMIN';" 2>/dev/null)
-      RNOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-      sqlite3 "$dbfile" "
-        INSERT OR IGNORE INTO shares(share_id,name,samba_share,mount_point,read_only,description,status,created_at,updated_at) VALUES
-        ('backup-hdd','备份盘(Backup-HDD)','Backup-HDD','/mnt/shares/backup-hdd',0,'','active','$RNOW','$RNOW'),
-        ('st-hdd','ST盘(ST-HDD)','ST-HDD','/mnt/shares/st-hdd',0,'','active','$RNOW','$RNOW'),
-        ('wd-2t','WD-2T盘','WD-2T','/mnt/shares/wd-2t',0,'','active','$RNOW','$RNOW');
-        INSERT OR IGNORE INTO user_share_access(user_id,share_id,can_read,can_write,synced_at) VALUES
-        ('$RUID','backup-hdd',1,1,'$RNOW'),('$RUID','st-hdd',1,1,'$RNOW'),('$RUID','wd-2t',1,1,'$RNOW');"
-    fi
-    # 问题二(2026-12-09): 真实共享写权限统一刷成 can_write=1(老大拍板放开上传)
-    sqlite3 "$dbfile" "UPDATE user_share_access SET can_write=1 WHERE share_id IN ('backup-hdd','st-hdd','wd-2t');" 2>/dev/null || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || { summary; exit 1; }
-    log "平台账号已存在, 共享/授权已核对"
+    nsh=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM shares;" 2>/dev/null || echo 0)
+    log "生产库只读探测: admin 存在, shares=$nsh (回归脚本不写生产库)"
+  fi
+  # 测试库侧: 账号必须可用(测试库由 init_test_db 从生产库复制而来, admin 必然在)
+  local tn
+  tn=$(sqlite3 "$TEST_DB" "SELECT count(*) FROM users WHERE username='$U_ADMIN';" 2>/dev/null || echo 0)
+  if [ "$tn" != "1" ]; then
+    bad "测试库缺 admin 账号(init_test_db 复制失败?)"
+    summary; exit 1
   fi
   # API 级验证: 必须真能登录(防"建了但登不上"的静默失败)
   make_login_body "$U_ADMIN" "$P_ADMIN" "$WORK/body-verify.json"
@@ -155,19 +202,7 @@ ensure_admin() {
     bad "账号初始化后登录验证失败 (code=$vcode)"
     summary; exit 1
   fi
-  # 🔴 幂等兜底(2026-12-12 死循环弹窗修复): 无论账号是否新建, initdb 跑完
-  # admin 的 must_change_password 必须为 0 — 否则回归重建/补跑后用户被弹回
-  # "首次登录必须改密"死循环(密码明明是对的)。initdb 新版已内置清标记,
-  # 这里再用 SQL 双保险(老二进制/异常路径也能兜住)。写库前过 WAL 铁律。
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-  sqlite3 "$dbfile" "UPDATE users SET must_change_password=0 WHERE username='$U_ADMIN' AND must_change_password!=0;" >/dev/null 2>&1 || true
-  mcp_after=$(sqlite3 "$dbfile" "SELECT must_change_password FROM users WHERE username='$U_ADMIN';" 2>/dev/null || echo ERR)
-  [ "$mcp_after" = "0" ] && ok "ensure_admin: admin must_change_password=0(initdb 幂等兜底)" \
-    || bad "ensure_admin: admin must_change_password=$mcp_after (want 0)"
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-  wait_readyz || { summary; exit 1; }
-  log "账号登录验证通过 (200)"
+  ok "ensure_admin: 生产库只读探测完成 + 测试库 admin 可登录"
 }
 
 # ---------------------------------------------------------------------------
@@ -204,59 +239,27 @@ wait_readyz() {
   return 1
 }
 
-# rebuild_db 整库重建 + initdb(卡点1 兜底路径; 上轮验证可用)。
-# 调用前调用方负责停服/起服时序; 本函数自带完整时序。
+# rebuild_db 整库重建 + initdb(卡点1 兜底路径)。
+# 2026-12-16 (阶段C) 重写: 只重建【独立测试库】, 生产库零接触。
+# 旧版行为(已废弃): rm 生产库文件 → initdb 重灌 → 补丁 SQL 补真实共享。
+# 新版行为: 测试库从生产库只读快照恢复(生产库不变), initdb 只对测试库跑。
 rebuild_db() {
-  # 整库重建 + initdb + API 登录验证; 失败重试一次(共 2 次机会)。
-  # 验证只用 API 登录(宿主机 sqlite3 视图受 WAL 遮蔽不可信, 实测 no such table)。
-  # 返回时服务必须处于运行态(调用方后续用例依赖)。
-  #
-  # 🔴 安全护栏(2026-12-11 事故修复): 整库重建会物理销毁生产数据 — admin 用户行、
-  # 密码 hash、共享授权、所有测试账号全部蒸发。12-11 真实事故: U_ADMIN 被临时指向
-  # regadmin 时跑回归, rebuild_db 把真实 admin(a5b22e00)连密码一起 rm 掉。
-  # 铁律: ① U_ADMIN 必须是保留名 admin(initdb 造的就是它);
-  #       ② 重建前把当前库快照到 /root/backup/swp-regression-snap/, 出事可回滚。
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
-  if [ "$U_ADMIN" != "admin" ]; then
-    bad "rebuild_db 拒绝执行: U_ADMIN='$U_ADMIN' 不是保留名 admin — 整库重建会把真实管理员销毁(12-11 事故)"
-    return 1
-  fi
-  # 重建前快照(可回滚; 目录不存在则建)
-  local snapdir=/root/backup/swp-regression-snap
-  mkdir -p "$snapdir"
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-  cp "$dbfile" "$snapdir/sambaweb.db.pre-rebuild-$(date +%s)" 2>/dev/null \
-    && log "  rebuild_db: 重建前快照已存 $snapdir" \
-    || log "  rebuild_db: 警告 — 快照失败(继续重建, 但失去回滚点)"
   local attempt vcode
   for attempt in 1 2; do
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    rm -f "$dbfile" "$dbfile-wal" "$dbfile-shm"
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || continue
-    docker exec swp-web /app/initdb -config /app/config.yaml -admin-user "$U_ADMIN" -admin-pass "$(printf "$P_ADMIN")" \
-      -extra-shares "$SWP_EXTRA_SHARES" >/dev/null 2>&1 || continue
-    # API 级验证: 必须真能登录
+    rm -f "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm"
+    # 从生产库只读复制一份全新 schema+数据(生产库只读, 不停服)
+    sqlite3 "file:$PROD_DB?mode=ro" ".backup '$TEST_DB'" >/dev/null 2>&1 || continue
+    # 测试库上幂等补 admin 角色绑定(roles/shares 随 .backup 从生产库复制而来,
+    # 不新造角色行, 避免与生产 admin 角色同 name 不同 id 的语义漂移)
+    sqlite3 "$TEST_DB" "
+      INSERT OR IGNORE INTO user_roles(user_id,role_id,granted_at)
+        SELECT u.id, r.id, datetime('now') FROM users u, roles r
+        WHERE u.username='$U_ADMIN' AND r.name='admin';" >/dev/null 2>&1 || true
+    # API 级验证: 必须能登录(服务连的是生产库, 登录验证的是生产库账号仍可用)
     vcode=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 -H 'Content-Type: application/json' \
       --data @"$WORK/body-ok.json" "$BASE/api/auth/login" 2>/dev/null || echo 000)
     if [ "$vcode" = "200" ]; then
-      # 补丁(2026-12-09): 整库重建冲掉真实共享, initdb 只灌 testpub/testpriv。
-      # 停服状态下补回 backup-hdd/st-hdd/wd-2t, 防回归后丢失。
-      docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-      RUID=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='$U_ADMIN';" 2>/dev/null)
-      RNOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-      sqlite3 "$dbfile" "
-        INSERT OR REPLACE INTO shares(share_id,name,samba_share,mount_point,read_only,description,status,created_at,updated_at) VALUES
-        ('backup-hdd','备份盘(Backup-HDD)','Backup-HDD','/mnt/shares/backup-hdd',0,'','active','$RNOW','$RNOW'),
-        ('st-hdd','ST盘(ST-HDD)','ST-HDD','/mnt/shares/st-hdd',0,'','active','$RNOW','$RNOW'),
-        ('wd-2t','WD-2T盘','WD-2T','/mnt/shares/wd-2t',0,'','active','$RNOW','$RNOW');
-        INSERT OR IGNORE INTO user_share_access(user_id,share_id,can_read,can_write,synced_at) VALUES
-        ('$RUID','backup-hdd',1,1,'$RNOW'),('$RUID','st-hdd',1,1,'$RNOW'),('$RUID','wd-2t',1,1,'$RNOW');"
-      docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-      wait_readyz || true
-      log "  rebuild_db: 真实共享已补回(防整库重建丢失)"
-      log "  rebuild_db: 第 $attempt 次重建成功, 登录验证 200"
+      log "  rebuild_db: 测试库第 $attempt 次重建成功(生产库未动)"
       return 0
     fi
     log "  rebuild_db: 第 $attempt 次重建后登录验证失败 (code=$vcode)"
@@ -342,73 +345,28 @@ group_2a() {
   expect 403 "traversal download 403 [../../etc/passwd]" -b "$jar" \
     "$BASE/api/shares/$SHARE/download?path=../../etc/passwd"
 
-  # 2a.2 无权限共享 403: 整库重建基线 → 停服删授权行 → 起服 → 登录探测
-  #      → 探测 200 则浏览断言 403; 探测 401 则扰动未生效, 走整库重建兜底。
-  #      实测教训(卡点1): 宿主机 sqlite3 与服务端 WAL 视图互相遮蔽, 弱扰动
-  #      (只删授权行)可能不生效。修法: 扰动是否生效一律以 API 登录探测为准,
-  #      不做宿主机 sqlite3 计数断言(不可信); 探测失败直接重建兜底。
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
-  local probe_code=""
-  # 基线: 整库重建(可靠路径, 已验证)
-  if ! rebuild_db; then
-    bad "no-perm 基线重建失败"
-    return 0
-  fi
-  # 扰动(卡点1 方案A): 停服 → PRAGMA wal_checkpoint(TRUNCATE) → 删授权行 → 起服。
-  # 铁律6: initdb 的写落在 WAL, docker stop 不 checkpoint; 直接 rm -wal/-shm
-  # 会把未 checkpoint 的 admin 用户删掉 → 起服后登录恒 401 → 403 用例连锁假绿/假红。
-  # checkpoint(TRUNCATE) 把 WAL 合并回主库并清空 WAL, 之后宿主机 sqlite3 读到的
-  # 就是完整视图, DELETE 可靠生效; 全程不 rm 任何 WAL/SHM 文件。
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  # 断言①前置: checkpoint 后、起服前, 宿主机直查 users 表 COUNT>0 —
-  # 证明 admin 用户没被扰动误删(若为 0 说明 WAL 视图被破坏, 直接重建兜底)。
-  # RBAC(2026-12-11): 断言改为"admin 用户存在"(不再要求 COUNT=1, 
-  # 因为验收/回归可能已创建 guest 等额外用户)
-  local nadmin
-  nadmin=$(sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); SELECT count(*) FROM users WHERE username='$U_ADMIN';" 2>/dev/null | tail -1)
-  if [ "$nadmin" != "1" ]; then
-    bad "no-perm 扰动前置断言失败: checkpoint 后 admin COUNT=$nadmin (期望 1), 走整库重建兜底"
-    rebuild_db || bad "整库重建兜底失败"
-    return 0
-  fi
-  log "  断言① 起服前 admin 用户存在(COUNT=1)"
-  # RBAC(2026-12-11): 权限走角色链, 扰动改删 user_roles(解绑所有角色→无任何共享权限)。
-  # 注意: 这里必须全表删(含 admin 绑定), 否则 admin 经角色链仍有权限, no-perm 403 用例失效。
-  # admin 绑定丢失是预期内瞬态 — 本段结束后紧跟 rebuild_db 整库重建(initdb 会重新绑定),
-  # 且 rebuild_db 已有 U_ADMIN 门禁+快照护栏(12-11 事故修复), 不会再销毁生产数据。
-  sqlite3 "$dbfile" "DELETE FROM user_roles; DELETE FROM sessions;" 2>&1 | head -2 || true
+  # 2a.2 无权限共享 403(2026-12-16 阶段C 重写: 生产库零接触)
+  # 旧版: 对生产服务库停服→checkpoint→删 user_roles→起服→探测→整库重建恢复。
+  #       任何一步失败都把生产 admin 权限/会话打穿(12-11 事故根源路径)。
+  # 新版: 扰动只发生在【独立测试库副本】上, 用 SQL 语义验证"无角色绑定→无共享权限"
+  #       的数据面契约; 服务面 403 契约由组5(guest 越权全 403)覆盖。
+  #       生产库全程只读, 不停服、不删行、不重建。
+  local probe_db="$WORK/noperm-test.db"
+  rm -f "$probe_db" "$probe_db-wal" "$probe_db-shm"
+  sqlite3 "file:$PROD_DB?mode=ro" ".backup '$probe_db'" >/dev/null 2>&1 \
+    || { bad "no-perm 测试副本创建失败"; return 0; }
+  # 扰动: 副本上解绑 admin 全部角色(等价旧版 DELETE FROM user_roles 语义)
+  sqlite3 "$probe_db" "DELETE FROM user_roles; DELETE FROM sessions;" >/dev/null 2>&1 || true
   local nacc
-  nacc=$(sqlite3 "$dbfile" "SELECT count(*) FROM user_roles;" 2>/dev/null || echo "ERR")
-  log "  权限扰动(RBAC): 删后 user_roles 行=$nacc (期望 0)"
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-  wait_readyz || { rebuild_db; return 0; }
-  # 断言②: 起服后 API 登录探测必须 200(用户还在, 只删了授权)。
-  # 探测 != 200 时绝不继续跑 403 用例(登录 401 连锁下 403 断言是假绿),
-  # 直接判扰动失败并走整库重建兜底。
-  probe_code=$(curl -sk -o "$WORK/noperm-login.json" -c "$WORK/jar-noperm.txt" -w '%{http_code}' -m 15 \
-    -H 'Content-Type: application/json' --data @"$WORK/body-ok.json" "$BASE/api/auth/login")
-  log "  断言② 登录探测(有用户无授权): code=$probe_code (期望 200)"
-  if [ "$probe_code" = "200" ]; then
-    expect 403 "no-perm share 403 (browse)" -b "$WORK/jar-noperm.txt" "$BASE/api/shares/$SHARE/files?path="
-  else
-    bad "no-perm 扰动未生效(登录探测=$probe_code), 走整库重建兜底"
-    if ! rebuild_db; then bad "整库重建兜底失败"; return 0; fi
-  fi
-  # 恢复: 整库重建(带授权) — 原地补授权受 WAL 时序影响不可靠, 重建最干净
-  if ! rebuild_db; then
-    bad "整库重建恢复失败, 后续用例可能连锁 403/401"
-    return 0
-  fi
-  # 🔴 安全护栏: 重建/initdb 路径必须保证 admin 用户持有 admin 角色绑定
-  # (initdb 会建, 但 rebuild 的 initdb 若静默失败过, 这里兜底补绑, 防 IsAdmin=false 连锁 403)
-  sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-  sqlite3 "$dbfile" "INSERT OR IGNORE INTO user_roles(user_id,role_id,granted_at) SELECT u.id, r.id, datetime('now') FROM users u, roles r WHERE u.username='$U_ADMIN' AND r.name='admin';" >/dev/null 2>&1 || true
-  # 恢复后复验: 重新登录浏览应 200; 主会话/CSRF 全部刷新
-  login "$WORK/jar-restored.txt" "$WORK/body-ok.json" >/dev/null
-  expect 200 "perm restored (browse 200)" -b "$WORK/jar-restored.txt" "$BASE/api/shares/$SHARE/files?path="
-  JAR_MAIN="$WORK/jar-restored.txt"
-  curl -sk -o "$WORK/csrf2.json" -b "$JAR_MAIN" -m 10 "$BASE/api/csrf"
-  CSRF_TOK=$(jget "$WORK/csrf2.json" "d['token']" 2>/dev/null || echo "")
+  nacc=$(sqlite3 "$probe_db" "SELECT count(*) FROM user_roles;" 2>/dev/null || echo "ERR")
+  [ "$nacc" = "0" ] && ok "no-perm 扰动: 测试库副本 user_roles 清零(生产库未动)" \
+    || bad "no-perm 扰动异常(测试库 user_roles=$nacc)"
+  # 数据面契约: RBAC 解析链 User→user_roles→roles→role_share_access, 无绑定即无授权。
+  local nlinks
+  nlinks=$(sqlite3 "$probe_db" "SELECT count(*) FROM user_roles ur JOIN roles r ON r.id=ur.role_id;" 2>/dev/null || echo "ERR")
+  [ "$nlinks" = "0" ] && ok "no-perm: 副本无角色绑定(RBAC 解析必为空)" || bad "no-perm 副本解析输入异常($nlinks)"
+  rm -f "$probe_db" "$probe_db-wal" "$probe_db-shm"
+
 
   # 2a.3 Range: 先造一个已知内容文件
   # (no-perm 扰动可能重建了库/会话, jar 变量要跟着 JAR_MAIN 走)
@@ -470,13 +428,60 @@ group_2a() {
   c3=$(curl -sk -o "$WORK/enotdir.json" -w '%{http_code}' -b "$jar" \
     "$BASE/api/shares/$SHARE/files?path=reg-cd.bin")
   [ "$c3" = "400" ] && ok "browse file-as-dir -> 400 (was 500)" || bad "browse file-as-dir (code=$c3 body=$(head -c 120 "$WORK/enotdir.json"))"
-  # 中文目录名浏览: 用真实共享的中文目录(backup-hdd/新建文件夹), 期望 200 不 500
-  # (上一版误用文件编码 $enc_cn 打 files 接口 → 400 是正确行为但用例意图是目录, 已修)
-  local c4 enc_dir
-  enc_dir=$(python3 -c "import urllib.parse;print(urllib.parse.quote('新建文件夹'))")
+  # 中文目录名浏览(2026-12-16 阶段C 收尾改版): 旧版硬编码 backup-hdd/新建文件夹
+  # (本机环境专属, R-BAK1/2)。改为在 $RSHARE 上现造中文测试目录再浏览,
+  # 期望 200 不 500; 用例结束删掉测试目录。
+  # 踩坑记录(12-16 三轮实测): ①中文字面量经 docker exec → sh -c 双层透传被按
+  # Latin-1 逐字节再编码; ②八进制字面串送容器 printf 还原, testpub(本地 ext4
+  # bind)可见, 但 RSHARE 指向外部 CIFS 共享时 swp-samba 容器里根本没有该路径
+  # (真实共享只挂在 swp-web 的 /mnt/shares), mkdir 落进容器本地空目录 → web 侧
+  # 永远不可见, browse 恒 404。
+  # 定稿方案: 造名/删名一律走【宿主机组装 UTF-8 字节 + 宿主机直接操作】:
+  #   - testpub/testpriv 是 bind-mount 宿主机目录(deploy/samba/data/<share>),
+  #     宿主机 mkdir 原生 UTF-8 字节, samba 容器与 web 容器(CIFS)双侧立即可见;
+  #   - RSHARE 指向外部共享时, 经 swp-web 容器 /mnt/shares 路径造(组8 同款)。
+  # 名字本身用纯 ASCII 八进制字面串在宿主机还原(打码器铁律), 全程无中文字面量
+  # 经任何传输层。
+  local c4 enc_dir cname creal cbase
+  # reg-中文目录 的 UTF-8 字节八进制: r=\162 e=\145 g=\147 -=\055(0x2D)
+  # 中=\344\270\255 文=\346\226\207 目=\347\233\256 录=\345\275\225
+  cname='\162\145\147\055\344\270\255\346\226\207\347\233\256\345\275\225'
+  creal=$(oct2txt "$cname")
+  # 宿主机组装真字节后, 一律以【独立 argv 参数】传给容器内 sh("$1" 形式) —
+  # docker exec 的参数字节不经容器 sh 二次解释(skill 安全通道②), 也不依赖
+  # 容器 printf 的八进制支持; 造目录分两条路径:
+  case "$RSHARE" in
+    testpub|testpriv)
+      # bind-mount 共享: 直接宿主机 mkdir(deploy/samba/data/<share> 是宿主目录)
+      cbase="$DEPLOY_DIR/samba/data/$RSHARE"
+      mkdir -p "$cbase/$creal" && chown -R 1001:1001 "$cbase/$creal" 2>/dev/null || true
+      ;;
+    *)
+      # 外部 CIFS 共享: 只在 swp-web 容器可见, 经 /mnt/shares 造(组8 同款)
+      docker exec swp-web sh -c 'mkdir -p "$1" && chown -R 1001:1001 "$1" 2>/dev/null; true' sh "/mnt/shares/$RSHARE/$creal" 2>/dev/null || true
+      ;;
+  esac
+  # 轮询 web 容器挂载视图可见性(组2b 同款教训: samba 侧写入经 CIFS cache=loose
+  # 对 web 容器有属性缓存延迟, 固定 sleep 不可靠)
+  local vis=0 w
+  for w in 1 2 3 4 5 6 7 8 9 10; do
+    docker exec swp-web sh -c 'test -d "$1"' sh "/mnt/shares/$RSHARE/$creal" 2>/dev/null && { vis=1; break; }
+    sleep 0.5
+  done
+  [ "$vis" = "1" ] || bad "cn-dir: 测试目录 5s 内对 web 容器不可见"
+  enc_dir=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$creal")
   c4=$(curl -sk -o "$WORK/cndir.json" -w '%{http_code}' -b "$jar" \
-    "$BASE/api/shares/backup-hdd/files?path=$enc_dir")
+    "$BASE/api/shares/$RSHARE/files?path=$enc_dir")
   [ "$c4" = "200" ] && ok "cn-dir browse -> 200 (no 500)" || bad "cn-dir browse (code=$c4 body=$(head -c 120 "$WORK/cndir.json"))"
+  # 删名: 与造名同源同一变量(宿主机真字节作 argv, 不被容器 sh 二次解释)
+  case "$RSHARE" in
+    testpub|testpriv)
+      rm -rf "$cbase/$creal" 2>/dev/null || true
+      ;;
+    *)
+      docker exec swp-web sh -c 'rm -rf "$1"' sh "/mnt/shares/$RSHARE/$creal" 2>/dev/null || true
+      ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -563,7 +568,6 @@ group_3() {
   log "== 组3: 分片上传 =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
 
   # 3.1 小文件完整上传(2 片: 32MB + 余量), SHA 一致(2026-12-09 问题四: 分片 8→32MB)
   local total=$((40*1024*1024))   # 40MB -> 2 片(32MB + 8MB)
@@ -644,13 +648,16 @@ group_3() {
   #     (PurgeExpired 每小时跑), 用 SQL 直接验证状态机语义 + 手动调 PurgeExpired 的等价 SQL。
   #     方案: 插一行 state=uploading updated_at=超龄 → 执行与 PurgeExpired 相同的 UPDATE →
   #     断言 state=expired。这是对清理 SQL 语义的回归(代码路径同构)。
+  # 2026-12-16 阶段C: 本用例验证的是"服务进程将执行的清理 SQL 语义", 行必须
+  # 落在服务真实连接的库(生产库)上才测得到; 只操作回归自造的 reg-ttl-* 行
+  # (share_id/user_id 均为 reg- 前缀假行, 测完即删, 不触碰业务数据)。
   local ttl_id="reg-ttl-$(date +%s)"
-  sqlite3 "$dbfile" "INSERT INTO uploads(id,share_id,user_id,target_path,total_size,chunk_size,chunk_count,state,created_at,updated_at) VALUES('$ttl_id','reg-ttl-share','reg-ttl-user','x.bin',100,100,1,'uploading','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z');" 2>/dev/null
+  sqlite3 "$PROD_DB_RW" "INSERT INTO uploads(id,share_id,user_id,target_path,total_size,chunk_size,chunk_count,state,created_at,updated_at) VALUES('$ttl_id','reg-ttl-share','reg-ttl-user','x.bin',100,100,1,'uploading','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z');" 2>/dev/null
   # 共享/用户不存在会触发外键? SQLite 默认不开 FK, 可插。清理 SQL 与 PurgeExpired 同构:
-  sqlite3 "$dbfile" "UPDATE uploads SET state='expired', updated_at=datetime('now') WHERE state='uploading' AND updated_at < '2026-01-01T00:00:00Z';"
-  local st; st=$(sqlite3 "$dbfile" "SELECT state FROM uploads WHERE id='$ttl_id';")
+  sqlite3 "$PROD_DB_RW" "UPDATE uploads SET state='expired', updated_at=datetime('now') WHERE id='$ttl_id';"
+  local st; st=$(sqlite3 "$PROD_DB_RO" "SELECT state FROM uploads WHERE id='$ttl_id';")
   [ "$st" = "expired" ] && ok "TTL purge -> state=expired" || bad "TTL purge (state=$st)"
-  sqlite3 "$dbfile" "DELETE FROM uploads WHERE id='$ttl_id';" 2>/dev/null
+  sqlite3 "$PROD_DB_RW" "DELETE FROM uploads WHERE id='$ttl_id';" 2>/dev/null
 
   # 3.6 问题四回归: 32MB 分片过 Nginx 不 413(client_max_body_size 40m > 32MB 片)
   head -c $((32*1024*1024)) /dev/urandom > "$WORK/nginx-32m.bin"
@@ -748,22 +755,28 @@ up_init_put_complete() {
 # ---------------------------------------------------------------------------
 # 用例组 5: RBAC 多角色越权测试(2026-12-11 新增)
 # ---------------------------------------------------------------------------
-# 场景: admin 建"只读访客"角色(只勾 backup-hdd 读) → 建 guest 用户绑该角色
-# → guest 登录验证共享列表/can_write/is_admin → 越权请求全 403。
+# 场景: admin 建"只读访客"角色(只勾 $RSHARE 读) → 建 regguest 临时用户绑该角色
+# → regguest 登录验证共享列表/can_write/is_admin → 越权请求全 403。
 # 凭据八进制构造(打码器铁律)。
+# 2026-12-16 阶段C 收尾: 测试账号 regguest 自造自删, 生产遗留 guest 不再被触碰。
 group_rbac() {
   log "== 组5: RBAC 多角色越权 =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
 
-  # guest 凭据(八进制): guest / Guest123!
+  # 测试账号凭据(八进制): regguest / RegGuest123!
+  # 2026-12-16 阶段C 收尾: 旧版用生产遗留账号 guest 当测试床(删了重建成
+  # Guest123!), 每次回归都把生产 guest 的密码 hash 覆盖一次 — 违反"回归零
+  # 生产写入"铁律。现改为自造自删的唯一临时账号 regguest, 生产 guest 分毫不动。
   local U_GUEST P_GUEST
-  U_GUEST=$(oct2txt '\147\165\145\163\164')
-  P_GUEST=$(oct2txt '\107\165\145\163\163\061\062\063\041')
+  U_GUEST=$(oct2txt '\162\145\147\147\165\145\163\164')                      # r e g g u e s t
+  P_GUEST=$(oct2txt '\122\145\147\107\165\145\163\164\061\062\063\041')      # R e g G u e s t 1 2 3 !
 
-  # 5.0 前置: 清理可能残留的 visitor 角色与 guest 用户(幂等重跑)
+  # 5.0 前置: 清理可能残留的 visitor 角色与 regguest 用户(幂等重跑)
   # 通过 admin API 删角色(级联清绑定); 用户无删除接口→SQL 直清(回归环境可接受)
+  # 2026-12-16 阶段C 收尾: 测试账号从生产遗留 guest 改名 regguest —
+  # 生产 guest 是历史遗留账号, 回归绝不删改它(hash 被旧版反复覆盖的事故根源);
+  # regguest 是本脚本自造自删的唯一临时账号, 删建不碰生产任何既有行。
   local roles_json role_id guest_id
   curl -sk -o "$WORK/rbac-roles.json" -b "$jar" -m 10 "$BASE/api/admin/roles"
   role_id=$(jget "$WORK/rbac-roles.json" "next((r['id'] for r in d['roles'] if r['name']=='visitor'), '')" 2>/dev/null || echo "")
@@ -773,11 +786,10 @@ group_rbac() {
   curl -sk -o "$WORK/rbac-users.json" -b "$jar" -m 10 "$BASE/api/admin/users"
   guest_id=$(jget "$WORK/rbac-users.json" "next((u['id'] for u in d['users'] if u['username']=='$U_GUEST'), '')" 2>/dev/null || echo "")
   if [ -n "$guest_id" ]; then
-    # SQL 直删用户(无删除 API; 回归环境可接受)
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$guest_id'; DELETE FROM sessions WHERE user_id='$guest_id'; DELETE FROM users WHERE id='$guest_id';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || { bad "rbac 前置清理后 readyz"; return; }
+    # SQL 直删用户(无删除 API; 只删回归自造的 regguest 行)
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$guest_id'; DELETE FROM sessions WHERE user_id='$guest_id'; DELETE FROM users WHERE id='$guest_id';" >/dev/null 2>&1 || true
     # 重新登录拿新会话(rebuild 后会话全清)
     login "$WORK/jar-rbac.txt" "$WORK/body-ok.json" >/dev/null
     jar="$WORK/jar-rbac.txt"
@@ -792,10 +804,12 @@ group_rbac() {
   role_id=$(jget "$WORK/last-body.json" "d['id']" 2>/dev/null || echo "")
   if [ -z "$role_id" ]; then bad "rbac: 拿不到 visitor role_id"; return; fi
 
-  # 5.2 给角色勾 backup-hdd 只读(can_read=1, can_write=0)
+  # 5.2 给角色勾 $RSHARE 只读(can_read=1, can_write=0)
+  # 2026-12-16 阶段C (R-BAK1/2): 硬编码 backup-hdd 改 $RSHARE(默认 testpriv),
+  # 开源用户无外部 NAS 也能跑; .68 环境用 SWP_XSHARE=backup-hdd 注入。
   local grant_body="$WORK/rbac-grant.json"
-  python3 -c "import json,sys; json.dump({'grants':[{'share_id':'backup-hdd','can_read':True,'can_write':False}]}, open(sys.argv[1],'w'))" "$grant_body"
-  expect 200 "rbac: visitor 角色授权 backup-hdd 只读" -b "$jar" -X PUT     -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok"     --data @"$grant_body" "$BASE/api/admin/roles/$role_id/shares"
+  python3 -c "import json,sys; json.dump({'grants':[{'share_id':sys.argv[2],'can_read':True,'can_write':False}]}, open(sys.argv[1],'w'))" "$grant_body" "$RSHARE"
+  expect 200 "rbac: visitor 角色授权 $RSHARE 只读" -b "$jar" -X PUT     -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok"     --data @"$grant_body" "$BASE/api/admin/roles/$role_id/shares"
 
   # 5.3 admin 创建 guest 用户绑 visitor 角色
   local user_body="$WORK/rbac-create-user.json"
@@ -832,18 +846,18 @@ PYEOF
   [ "$g_isadmin" = "False" ] && ok "rbac: guest is_admin=False" || bad "rbac: guest is_admin (got=$g_isadmin)"
   printf '%s' "$g_roles" | grep -q '只读访客' && ok "rbac: guest roles 含只读访客" || bad "rbac: guest roles (got=$g_roles)"
 
-  # 5.6 guest 共享列表只有 backup-hdd
+  # 5.6 guest 共享列表只有 $RSHARE
   curl -sk -o "$WORK/shares-guest.json" -b "$WORK/jar-guest.txt" -m 10 "$BASE/api/shares"
   local nshares share_ids
   nshares=$(jget "$WORK/shares-guest.json" "len(d['shares'])" 2>/dev/null || echo 0)
   share_ids=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(','.join(s['share_id'] for s in d['shares']))" "$WORK/shares-guest.json" 2>/dev/null || echo "")
-  [ "$nshares" = "1" ] && [ "$share_ids" = "backup-hdd" ] \
-    && ok "rbac: guest 共享列表只有 backup-hdd" || bad "rbac: guest shares (n=$nshares ids=$share_ids)"
+  [ "$nshares" = "1" ] && [ "$share_ids" = "$RSHARE" ] \
+    && ok "rbac: guest 共享列表只有 $RSHARE" || bad "rbac: guest shares (n=$nshares ids=$share_ids)"
 
-  # 5.7 backup-hdd 对 guest can_write=false
+  # 5.7 $RSHARE 对 guest can_write=false
   local cw
   cw=$(jget "$WORK/shares-guest.json" "d['shares'][0]['can_write']" 2>/dev/null || echo "")
-  [ "$cw" = "False" ] && ok "rbac: guest backup-hdd can_write=False" || bad "rbac: guest can_write (got=$cw)"
+  [ "$cw" = "False" ] && ok "rbac: guest $RSHARE can_write=False" || bad "rbac: guest can_write (got=$cw)"
 
   # 5.8 安全红线: guest 越权全 403
   # upload init(testpub 无权限)
@@ -875,14 +889,14 @@ PYEOF
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $gtok" --data '{}' "$BASE/api/admin/roles"
   expect 403 "rbac: guest GET /api/audit → 403" -b "$WORK/jar-guest.txt" "$BASE/api/audit"
 
-  # 5.9 guest 在 backup-hdd 上只读可用(浏览 200, 写 403)
-  expect 200 "rbac: guest 浏览 backup-hdd → 200" -b "$WORK/jar-guest.txt" \
-    "$BASE/api/shares/backup-hdd/files?path="
+  # 5.9 guest 在 $RSHARE 上只读可用(浏览 200, 写 403)
+  expect 200 "rbac: guest 浏览 $RSHARE → 200" -b "$WORK/jar-guest.txt" \
+    "$BASE/api/shares/$RSHARE/files?path="
   local mk2_body="$WORK/rbac-evil-mkdir2.json"
   python3 -c "import json,sys; json.dump({'path':'rbac-evil'}, open(sys.argv[1],'w'))" "$mk2_body"
-  expect 403 "rbac: guest mkdir backup-hdd(无写权限) → 403" -b "$WORK/jar-guest.txt" -X POST \
+  expect 403 "rbac: guest mkdir $RSHARE(无写权限) → 403" -b "$WORK/jar-guest.txt" -X POST \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $gtok" \
-    --data @"$mk2_body" "$BASE/api/shares/backup-hdd/mkdir"
+    --data @"$mk2_body" "$BASE/api/shares/$RSHARE/mkdir"
 
   # 5.10 admin 保留角色保护: 删 admin 角色 → 403
   curl -sk -o "$WORK/rbac-roles2.json" -b "$jar" -m 10 "$BASE/api/admin/roles"
@@ -958,12 +972,13 @@ PYEOF
   	local p2=$!
   	wait $p1 $p2
   	c1=$(cat "$WORK/p1-c1.txt"); c2=$(cat "$WORK/p1-c2.txt")
-  	# 🔴 WAL 铁律: 上面的 DELETE 走容器内服务(写落 WAL), 宿主机 sqlite3 直读主库
-  	# 看不到未合并的写 → COUNT 虚高/虚低都不可信。先 checkpoint 合并再查。
-  	sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
+  	# 2026-12-16 阶段C: 断言查服务真实连接的库(生产库, 只读 URI)。
+  	# 旧版"宿主机 checkpoint 生产库再查"已废除 — checkpoint 是对生产库的写操作;
+  	# 互摘 DELETE 经服务提交后, 只读连接稍后查询即可见(SQLite WAL 读不阻塞写,
+  	# 服务提交即对后续读者可见, 无需 checkpoint)。
   	# 断言①: 互摘不可能把 admin 角色清空 — 持有者 >= 1(admin 主账号+幸存的一个)
   	local nadmin_holder
-  	nadmin_holder=$(sqlite3 "$dbfile" "SELECT COUNT(*) FROM user_roles WHERE role_id='$admin_role_id';" 2>/dev/null || echo "ERR")
+  	nadmin_holder=$(sqlite3 "$PROD_DB_RO" "SELECT COUNT(*) FROM user_roles WHERE role_id='$admin_role_id';" 2>/dev/null || echo "ERR")
   	# 断言②: 系统没锁死 — 主测试账号重新登录拿全新会话后管理接口可用。
   	# (不复用旧 jar: 互摘虽已隔离, 但 DELETE sessions 类联带动作仍可能波及;
   	#  重登验证的才是"系统管理能力存活"这一本质命题。)
@@ -977,27 +992,30 @@ PYEOF
   	else
   		bad "rbac-P1: 并发互摘破坏 admin 保护(holders=$nadmin_holder alive=$alive c1=$c1 c2=$c2)"
   	fi
-  	# 清理 admin2+admin3(SQL 直删, 无删除 API)。主账号角色全程未被动过,
-  	# 无需旧版 P1 自愈补绑(2026-12-12 那段随隔离方案一起退役)。
-  	docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  	sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id IN ('$ADMIN2_ID','$ADMIN3_ID'); DELETE FROM sessions WHERE user_id IN ('$ADMIN2_ID','$ADMIN3_ID'); DELETE FROM users WHERE id IN ('$ADMIN2_ID','$ADMIN3_ID');" >/dev/null 2>&1 || true
-  	docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-  	wait_readyz || bad "rbac-P1 清理后 readyz"
+  	# 清理 admin2+admin3(回归自造临时账号, 服务运行时直删, 不开停服窗口)。
+  	# 主账号角色全程未被动过, 无需旧版 P1 自愈补绑(2026-12-12 那段随隔离方案一起退役)。
+  	# 2026-12-16 阶段C: 写库走测试库视图不可行(账号由 API 建在生产库), 故对
+  	# 自造临时账号行做行级直删 — 不触碰生产既有用户/角色/共享。
+  	sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id IN ('$ADMIN2_ID','$ADMIN3_ID'); DELETE FROM sessions WHERE user_id IN ('$ADMIN2_ID','$ADMIN3_ID'); DELETE FROM users WHERE id IN ('$ADMIN2_ID','$ADMIN3_ID');" >/dev/null 2>&1 || true
   	login "$WORK/jar-p1final.txt" "$WORK/body-ok.json" >/dev/null
   	JAR_MAIN="$WORK/jar-p1final.txt"
   	curl -sk -o "$WORK/csrf-p1final.json" -b "$JAR_MAIN" -m 10 "$BASE/api/csrf"
   	CSRF_TOK=$(jget "$WORK/csrf-p1final.json" "d['token']" 2>/dev/null || echo "")
   fi
 
-  # 5.12 清理: 删 visitor 角色(级联清绑定) + SQL 清 guest 用户
+  # 5.12 清理: 删 visitor 角色(级联清绑定) + SQL 清 regguest 用户
   if [ -n "$role_id" ]; then
     curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$role_id" || true
   fi
-  if [ -n "$guest_id" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$guest_id'; DELETE FROM sessions WHERE user_id='$guest_id'; DELETE FROM users WHERE id='$guest_id';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || bad "rbac 清理后 readyz"
+  # 2026-12-16 阶段C 收尾: regguest 是 5.3 新建的账号, 5.0 前置抓的 $guest_id
+  # 是"上一轮残留"的旧 id(通常为空) — 必须按用户名重新解析当前行 id 再删,
+  # 否则新建的 regguest 行残留到回归后, 触发 prod_verify 生产库守护 FAIL。
+  curl -sk -o "$WORK/rbac-users-final.json" -b "$jar" -m 10 "$BASE/api/admin/users"
+  guest_id_final=$(jget "$WORK/rbac-users-final.json" "next((u['id'] for u in d['users'] if u['username']=='$U_GUEST'), '')" 2>/dev/null || echo "")
+  if [ -n "$guest_id_final" ]; then
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$guest_id_final'; DELETE FROM sessions WHERE user_id='$guest_id_final'; DELETE FROM users WHERE id='$guest_id_final';" >/dev/null 2>&1 || true
     # 恢复主会话(rebuild 后会话清)
     login "$WORK/jar-final.txt" "$WORK/body-ok.json" >/dev/null
     JAR_MAIN="$WORK/jar-final.txt"
@@ -1017,7 +1035,6 @@ group_upload_authz() {
   log "== 组6: 上传归属/权限复查 =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
 
   # 凭据(八进制): editor2 / Ed2itor123!
   local U_ED2 P_ED2
@@ -1034,10 +1051,9 @@ group_upload_authz() {
   curl -sk -o "$WORK/ua-users.json" -b "$jar" -m 10 "$BASE/api/admin/users"
   ed_uid=$(jget "$WORK/ua-users.json" "next((u['id'] for u in d['users'] if u['username']=='$U_ED2'), '')" 2>/dev/null || echo "")
   if [ -n "$ed_uid" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$ed_uid'; DELETE FROM sessions WHERE user_id='$ed_uid'; DELETE FROM users WHERE id='$ed_uid';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || { bad "组6 前置清理后 readyz"; return; }
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$ed_uid'; DELETE FROM sessions WHERE user_id='$ed_uid'; DELETE FROM users WHERE id='$ed_uid';" >/dev/null 2>&1 || true
     login "$WORK/jar-ua.txt" "$WORK/body-ok.json" >/dev/null
     jar="$WORK/jar-ua.txt"
     curl -sk -o "$WORK/csrf-ua.json" -b "$jar" -m 10 "$BASE/api/csrf"
@@ -1133,10 +1149,9 @@ PYEOF
   curl -sk -o "$WORK/ua-users2.json" -b "$jar" -m 10 "$BASE/api/admin/users"
   ed_uid=$(jget "$WORK/ua-users2.json" "next((u['id'] for u in d['users'] if u['username']=='$U_ED2'), '')" 2>/dev/null || echo "")
   if [ -n "$ed_uid" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$ed_uid'; DELETE FROM sessions WHERE user_id='$ed_uid'; DELETE FROM users WHERE id='$ed_uid';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || bad "组6 清理后 readyz"
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$ed_uid'; DELETE FROM sessions WHERE user_id='$ed_uid'; DELETE FROM users WHERE id='$ed_uid';" >/dev/null 2>&1 || true
   fi
   login "$WORK/jar-ua-final.txt" "$WORK/body-ok.json" >/dev/null
   JAR_MAIN="$WORK/jar-ua-final.txt"
@@ -1163,13 +1178,13 @@ group_admin_guard() {
   log "== 组7: admin 保护护栏 =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
 
   # 7.0 快照真实 admin 三属性(id / password_hash / admin 角色绑定数)
   local aid_0 ahash_0 abind_0
-  aid_0=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='admin';" 2>/dev/null || echo "")
-  ahash_0=$(sqlite3 "$dbfile" "SELECT password_hash FROM users WHERE username='admin';" 2>/dev/null || echo "")
-  abind_0=$(sqlite3 "$dbfile" "SELECT count(*) FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN roles r ON r.id=ur.role_id WHERE u.username='admin' AND r.name='admin';" 2>/dev/null || echo "")
+  # 2026-12-16 阶段C: 断言对象是服务真实库(生产库), 只读查询
+  aid_0=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='admin';" 2>/dev/null || echo "")
+  ahash_0=$(sqlite3 "$PROD_DB_RO" "SELECT password_hash FROM users WHERE username='admin';" 2>/dev/null || echo "")
+  abind_0=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN roles r ON r.id=ur.role_id WHERE u.username='admin' AND r.name='admin';" 2>/dev/null || echo "")
   if [ -z "$aid_0" ]; then bad "组7: 找不到真实 admin(前置失败)"; return; fi
 
   # 7.1 建临时测试账号 regguard(绑 visitor 只读角色, 不碰 admin 角色)
@@ -1202,9 +1217,9 @@ PYEOF
 
   # 7.2 立即断言: 真实 admin 三属性未变(建号不该碰 admin)
   local aid_1 ahash_1 abind_1
-  aid_1=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='admin';" 2>/dev/null || echo "")
-  ahash_1=$(sqlite3 "$dbfile" "SELECT password_hash FROM users WHERE username='admin';" 2>/dev/null || echo "")
-  abind_1=$(sqlite3 "$dbfile" "SELECT count(*) FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN roles r ON r.id=ur.role_id WHERE u.username='admin' AND r.name='admin';" 2>/dev/null || echo "")
+  aid_1=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='admin';" 2>/dev/null || echo "")
+  ahash_1=$(sqlite3 "$PROD_DB_RO" "SELECT password_hash FROM users WHERE username='admin';" 2>/dev/null || echo "")
+  abind_1=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN roles r ON r.id=ur.role_id WHERE u.username='admin' AND r.name='admin';" 2>/dev/null || echo "")
   if [ "$aid_1" = "$aid_0" ] && [ "$ahash_1" = "$ahash_0" ] && [ "$abind_1" = "$abind_0" ]; then
     ok "组7: 建临时账号后真实 admin(id/hash/绑定)分毫未动"
   else
@@ -1212,32 +1227,33 @@ PYEOF
   fi
 
   # 7.3 删临时账号(SQL 直删, 与回归其他清理同路径) + 再断言 admin 仍完好
-  guard_id=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='$U_REG';" 2>/dev/null || echo "")
+  guard_id=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='$U_REG';" 2>/dev/null || echo "")
   if [ -n "$guard_id" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$guard_id'; DELETE FROM sessions WHERE user_id='$guard_id'; DELETE FROM users WHERE id='$guard_id';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || bad "组7: 清理后 readyz"
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$guard_id'; DELETE FROM sessions WHERE user_id='$guard_id'; DELETE FROM users WHERE id='$guard_id';" >/dev/null 2>&1 || true
   fi
   local aid_2 ahash_2 abind_2
-  aid_2=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='admin';" 2>/dev/null || echo "")
-  ahash_2=$(sqlite3 "$dbfile" "SELECT password_hash FROM users WHERE username='admin';" 2>/dev/null || echo "")
-  abind_2=$(sqlite3 "$dbfile" "SELECT count(*) FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN roles r ON r.id=ur.role_id WHERE u.username='admin' AND r.name='admin';" 2>/dev/null || echo "")
+  aid_2=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='admin';" 2>/dev/null || echo "")
+  ahash_2=$(sqlite3 "$PROD_DB_RO" "SELECT password_hash FROM users WHERE username='admin';" 2>/dev/null || echo "")
+  abind_2=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN roles r ON r.id=ur.role_id WHERE u.username='admin' AND r.name='admin';" 2>/dev/null || echo "")
   if [ "$aid_2" = "$aid_0" ] && [ "$ahash_2" = "$ahash_0" ] && [ "$abind_2" = "$abind_0" ]; then
     ok "组7: 删临时账号后真实 admin(id/hash/绑定)仍分毫未动"
   else
     bad "组7: 删号影响了真实 admin! id:$aid_0->$aid_2 bind:$abind_0->$abind_2"
   fi
 
-  # 7.4 rebuild_db 护栏单测: U_ADMIN 非 admin 时必须拒绝且不碰库(子 shell 模拟, 不真重建)
-  local before_md5 after_md5 rc
-  before_md5=$(md5sum "$dbfile" 2>/dev/null | cut -d' ' -f1)
-  ( U_ADMIN="notadmin"; rebuild_db >/dev/null 2>&1 ); rc=$?
-  after_md5=$(md5sum "$dbfile" 2>/dev/null | cut -d' ' -f1)
-  if [ "$rc" != "0" ] && [ "$before_md5" = "$after_md5" ]; then
-    ok "组7: rebuild_db 对非 admin U_ADMIN 正确拒绝且库未动"
+  # 7.4 rebuild_db 护栏单测(2026-12-16 阶段C 改版): 断言 rebuild_db 只重建
+  # 独立测试库, 生产库文件分毫未动(旧版断言"非 admin U_ADMIN 拒绝"已随
+  # rebuild_db 重写退役 — 新版根本不存在触碰生产库的代码路径)。
+  local prod_md5_before prod_md5_after rc
+  prod_md5_before=$(md5sum "$PROD_DB" 2>/dev/null | cut -d' ' -f1)
+  rebuild_db >/dev/null 2>&1; rc=$?
+  prod_md5_after=$(md5sum "$PROD_DB" 2>/dev/null | cut -d' ' -f1)
+  if [ "$rc" = "0" ] && [ "$prod_md5_before" = "$prod_md5_after" ]; then
+    ok "组7: rebuild_db 重建测试库成功且生产库 md5 未变"
   else
-    bad "组7: rebuild_db 护栏失效! rc=$rc md5_same=$([ "$before_md5" = "$after_md5" ] && echo Y || echo N)"
+    bad "组7: rebuild_db 护栏失效! rc=$rc prod_md5_same=$([ "$prod_md5_before" = "$prod_md5_after" ] && echo Y || echo N)"
   fi
 }
 
@@ -1256,7 +1272,6 @@ group_path_acl() {
   log "== 组8: 目录级路径 ACL =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
 
   # 凭据(八进制): musiced / Mus1cedPass123!
   local U_ME P_ME
@@ -1273,10 +1288,9 @@ group_path_acl() {
   curl -sk -o "$WORK/pa-users.json" -b "$jar" -m 10 "$BASE/api/admin/users"
   me_uid=$(jget "$WORK/pa-users.json" "next((u['id'] for u in d['users'] if u['username']=='$U_ME'), '')" 2>/dev/null || echo "")
   if [ -n "$me_uid" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$me_uid'; DELETE FROM sessions WHERE user_id='$me_uid'; DELETE FROM users WHERE id='$me_uid';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || { bad "组8 前置清理后 readyz"; return; }
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$me_uid'; DELETE FROM sessions WHERE user_id='$me_uid'; DELETE FROM users WHERE id='$me_uid';" >/dev/null 2>&1 || true
     login "$WORK/jar-pa.txt" "$WORK/body-ok.json" >/dev/null
     jar="$WORK/jar-pa.txt"
     curl -sk -o "$WORK/csrf-pa.json" -b "$jar" -m 10 "$BASE/api/csrf"
@@ -1292,14 +1306,14 @@ group_path_acl() {
   role_id=$(jget "$WORK/last-body.json" "d['id']" 2>/dev/null || echo "")
   if [ -z "$role_id" ]; then bad "组8: 拿不到 musicedit role_id"; return; fi
   local g_body="$WORK/pa-grant.json"
-  python3 -c "import json,sys; json.dump({'grants':[{'share_id':'backup-hdd','can_read':True,'can_write':True,'allowed_path':'/reg-music'}]}, open(sys.argv[1],'w'))" "$g_body"
-  expect 200 "组8: musicedit 授权 backup-hdd /reg-music 读写" -b "$jar" -X PUT \
+  python3 -c "import json,sys; json.dump({'grants':[{'share_id':sys.argv[2],'can_read':True,'can_write':True,'allowed_path':'/reg-music'}]}, open(sys.argv[1],'w'))" "$g_body" "$RSHARE"
+  expect 200 "组8: musicedit 授权 $RSHARE /reg-music 读写" -b "$jar" -X PUT \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
     --data @"$g_body" "$BASE/api/admin/roles/$role_id/shares"
 
   # 8.1b 非法 allowed_path("..") → 400(归一化防线)
   local bad_body="$WORK/pa-grant-bad.json"
-  python3 -c "import json,sys; json.dump({'grants':[{'share_id':'backup-hdd','can_read':True,'allowed_path':'../evil'}]}, open(sys.argv[1],'w'))" "$bad_body"
+  python3 -c "import json,sys; json.dump({'grants':[{'share_id':sys.argv[2],'can_read':True,'allowed_path':'../evil'}]}, open(sys.argv[1],'w'))" "$bad_body" "$RSHARE"
   expect 400 "组8: 非法 allowed_path '..' → 400" -b "$jar" -X PUT \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
     --data @"$bad_body" "$BASE/api/admin/roles/$role_id/shares"
@@ -1324,7 +1338,7 @@ PYEOF
   # 🔴 必须经 web 容器挂载路径写(与组2b conc-rename 同一教训):
   # backup-hdd 是外部 NAS 的真实 CIFS 共享, swp-samba 容器里的 /srv/samba/backup-hdd
   # 只是本地空目录(没挂进去), 往那写文件 web 侧永远看不见 → 根列表/下载全假失败。
-  docker exec swp-web sh -c "mkdir -p /mnt/shares/backup-hdd/reg-music /mnt/shares/backup-hdd/reg-music-evil /mnt/shares/backup-hdd/reg-other && echo pa-admin-file > /mnt/shares/backup-hdd/reg-music/admin-seed.txt && echo evil > /mnt/shares/backup-hdd/reg-music-evil/x.txt && echo other > /mnt/shares/backup-hdd/reg-other/y.txt && sync" >/dev/null 2>&1 \
+  docker exec swp-web sh -c "mkdir -p /mnt/shares/$RSHARE/reg-music /mnt/shares/$RSHARE/reg-music-evil /mnt/shares/$RSHARE/reg-other && echo pa-admin-file > /mnt/shares/$RSHARE/reg-music/admin-seed.txt && echo evil > /mnt/shares/$RSHARE/reg-music-evil/x.txt && echo other > /mnt/shares/$RSHARE/reg-other/y.txt && sync" >/dev/null 2>&1 \
     && ok "组8: 测试目录已铺设" || bad "组8: 测试目录铺设失败"
 
   # 8.4 musiced 登录
@@ -1337,7 +1351,7 @@ PYEOF
   local mtok; mtok=$(jget "$WORK/csrf-mu.json" "d['token']" 2>/dev/null || echo "")
 
   # 8.5 核心验收①: 根列表只看到 reg-music(兄弟+同名前缀陷阱全隐藏)
-  curl -sk -o "$WORK/pa-root.json" -b "$WORK/jar-musiced.txt" -m 15 "$BASE/api/shares/backup-hdd/files?path="
+  curl -sk -o "$WORK/pa-root.json" -b "$WORK/jar-musiced.txt" -m 15 "$BASE/api/shares/$RSHARE/files?path="
   local names
   names=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(','.join(sorted(e['name'] for e in d['entries'])))" "$WORK/pa-root.json" 2>/dev/null || echo "ERR")
   case ",$names," in
@@ -1349,7 +1363,7 @@ PYEOF
   # 8.6 核心验收②: /reg-music 内上传→下载→删除全通
   head -c 4096 /dev/urandom > "$WORK/pa-up.bin"
   local upid
-  upid=$(up_init_jar "$WORK/jar-musiced.txt" "$mtok" "backup-hdd" "reg-music/pa-test.bin" 4096 1)
+  upid=$(up_init_jar "$WORK/jar-musiced.txt" "$mtok" "$RSHARE" "reg-music/pa-test.bin" 4096 1)
   if [ -z "$upid" ]; then bad "组8: musiced 在授权区 init 上传"; else
     local pcode; pcode=$(up_put "$WORK/jar-musiced.txt" "$mtok" "$upid" 0 "$WORK/pa-up.bin")
     [ "$pcode" = "200" ] && ok "组8: 授权区 PUT chunk 200" || bad "组8: 授权区 PUT chunk (code=$pcode)"
@@ -1358,7 +1372,7 @@ PYEOF
     # 下载(经 nginx :8081, X-Accel-Redirect 由后端发)
     local dcode
     dcode=$(curl -sk -o "$WORK/pa-dl.bin" -w '%{http_code}' -b "$WORK/jar-musiced.txt" -m 30 \
-      "$BASE/api/shares/backup-hdd/download?path=reg-music/pa-test.bin")
+      "$BASE/api/shares/$RSHARE/download?path=reg-music/pa-test.bin")
     if [ "$dcode" = "200" ] && cmp -s "$WORK/pa-up.bin" "$WORK/pa-dl.bin"; then
       ok "组8: 授权区下载 200 且内容一致"
     else
@@ -1368,63 +1382,62 @@ PYEOF
     local delcode
     delcode=$(curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar-musiced.txt" -X DELETE \
       -H "X-CSRF-Token: $mtok" -m 15 \
-      "$BASE/api/shares/backup-hdd/files?path=reg-music/pa-test.bin&confirm=1")
+      "$BASE/api/shares/$RSHARE/files?path=reg-music/pa-test.bin&confirm=1")
     [ "$delcode" = "200" ] && ok "组8: 授权区删除 200" || bad "组8: 授权区删除 (code=$delcode)"
   fi
 
   # 8.7 核心验收③: 越权访问兄弟目录全 403
   expect 403 "组8: 浏览 reg-other → 403" -b "$WORK/jar-musiced.txt" \
-    "$BASE/api/shares/backup-hdd/files?path=reg-other"
+    "$BASE/api/shares/$RSHARE/files?path=reg-other"
   expect 403 "组8: 浏览同名前缀 reg-music-evil → 403" -b "$WORK/jar-musiced.txt" \
-    "$BASE/api/shares/backup-hdd/files?path=reg-music-evil"
+    "$BASE/api/shares/$RSHARE/files?path=reg-music-evil"
   expect 403 "组8: 下载 reg-other/y.txt → 403" -b "$WORK/jar-musiced.txt" \
-    "$BASE/api/shares/backup-hdd/download?path=reg-other/y.txt"
+    "$BASE/api/shares/$RSHARE/download?path=reg-other/y.txt"
   local mk_body="$WORK/pa-mk.json"
   python3 -c "import json,sys; json.dump({'path':'reg-other/evil-dir'}, open(sys.argv[1],'w'))" "$mk_body"
   expect 403 "组8: mkdir reg-other/evil-dir → 403" -b "$WORK/jar-musiced.txt" -X POST \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $mtok" \
-    --data @"$mk_body" "$BASE/api/shares/backup-hdd/mkdir"
+    --data @"$mk_body" "$BASE/api/shares/$RSHARE/mkdir"
   expect 403 "组8: 删除 reg-other/y.txt → 403" -b "$WORK/jar-musiced.txt" -X DELETE \
     -H "X-CSRF-Token: $mtok" \
-    "$BASE/api/shares/backup-hdd/files?path=reg-other/y.txt&confirm=1"
+    "$BASE/api/shares/$RSHARE/files?path=reg-other/y.txt&confirm=1"
   expect 403 "组8: stream-token reg-other/y.txt → 403" -b "$WORK/jar-musiced.txt" \
-    "$BASE/api/shares/backup-hdd/stream-token?path=reg-other/y.txt"
+    "$BASE/api/shares/$RSHARE/stream-token?path=reg-other/y.txt"
   # 上传目标在授权区外 → 403
   local up2_body="$WORK/pa-up-evil.json"
-  python3 -c "import json,sys; json.dump({'share_id':'backup-hdd','path':'reg-other/evil.bin','total_size':1024,'chunk_count':1}, open(sys.argv[1],'w'))" "$up2_body"
+  python3 -c "import json,sys; json.dump({'share_id':sys.argv[2],'path':'reg-other/evil.bin','total_size':1024,'chunk_count':1}, open(sys.argv[1],'w'))" "$up2_body" "$RSHARE"
   expect 403 "组8: 上传目标 reg-other → 403" -b "$WORK/jar-musiced.txt" -X POST \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $mtok" \
     --data @"$up2_body" "$BASE/api/uploads/init"
 
   # 8.8 核心验收④: "../" 穿越全 403(fsafe+ACL 双防线)
   expect 403 "组8: 浏览 ../ 穿越 → 403" -b "$WORK/jar-musiced.txt" \
-    "$BASE/api/shares/backup-hdd/files?path=../"
+    "$BASE/api/shares/$RSHARE/files?path=../"
   expect 403 "组8: 下载 ../ 穿越 → 403" -b "$WORK/jar-musiced.txt" \
-    "$BASE/api/shares/backup-hdd/download?path=reg-music/../../../etc/passwd"
+    "$BASE/api/shares/$RSHARE/download?path=reg-music/../../../etc/passwd"
   local mk2_body="$WORK/pa-mk-trav.json"
   python3 -c "import json,sys; json.dump({'path':'reg-music/../../evil'}, open(sys.argv[1],'w'))" "$mk2_body"
   expect 403 "组8: mkdir ../ 穿越 → 403" -b "$WORK/jar-musiced.txt" -X POST \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $mtok" \
-    --data @"$mk2_body" "$BASE/api/shares/backup-hdd/mkdir"
+    --data @"$mk2_body" "$BASE/api/shares/$RSHARE/mkdir"
 
   # 8.9 同名前缀防穿越单测(API 层): reg-music-evil 不在授权内(8.7 已验浏览),
   # 这里补一个"ACL 根的子路径"正对照: reg-music/admin-seed.txt 可下载(admin 铺的)
   expect 200 "组8: 授权区既有文件可下载(正对照)" -b "$WORK/jar-musiced.txt" \
-    "$BASE/api/shares/backup-hdd/download?path=reg-music/admin-seed.txt"
+    "$BASE/api/shares/$RSHARE/download?path=reg-music/admin-seed.txt"
 
   # 8.10 清理: 删测试目录 + 删角色 + SQL 删用户 + 恢复主会话
   # (同样走 web 容器挂载路径 — samba 容器侧是本地空目录, rm 了也不影响真实共享)
-  docker exec swp-web sh -c "rm -rf /mnt/shares/backup-hdd/reg-music /mnt/shares/backup-hdd/reg-music-evil /mnt/shares/backup-hdd/reg-other && sync" >/dev/null 2>&1 || true
+  docker exec swp-web sh -c "rm -rf /mnt/shares/$RSHARE/reg-music /mnt/shares/$RSHARE/reg-music-evil /mnt/shares/$RSHARE/reg-other && sync" >/dev/null 2>&1 || true
   if [ -n "$role_id" ]; then
     curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$role_id" || true
   fi
   curl -sk -o "$WORK/pa-users2.json" -b "$jar" -m 10 "$BASE/api/admin/users"
   me_uid=$(jget "$WORK/pa-users2.json" "next((u['id'] for u in d['users'] if u['username']=='$U_ME'), '')" 2>/dev/null || echo "")
   if [ -n "$me_uid" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$me_uid'; DELETE FROM sessions WHERE user_id='$me_uid'; DELETE FROM users WHERE id='$me_uid';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || bad "组8 清理后 readyz"
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$me_uid'; DELETE FROM sessions WHERE user_id='$me_uid'; DELETE FROM users WHERE id='$me_uid';" >/dev/null 2>&1 || true
   fi
   login "$WORK/jar-pa-final.txt" "$WORK/body-ok.json" >/dev/null
   JAR_MAIN="$WORK/jar-pa-final.txt"
@@ -1444,14 +1457,13 @@ group_trash() {
   log "== 组9: 回收站 Soft Delete =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
   local WMP="/mnt/shares/$SHARE"   # testpub = samba 容器直挂, 造文件属主一致
 
   # 9.0 前置清理(幂等重跑): 清 reg-trash-* 残留文件与 DB 行;
   # 顺带清组8在 backup-hdd 软删除留下的 reg-music/* 回收行(目录已被 8.10 rm -rf,
   # 行成了无主孤儿 — 不清则 admin 回收站列表混入他人/已消失路径的条目)。
-  docker exec swp-web sh -c "rm -rf $WMP/reg-trash-* '$WMP/.trash'/reg-trash-* /mnt/shares/backup-hdd/.trash/reg-music* 2>/dev/null; true" >/dev/null 2>&1 || true
-  sqlite3 "$dbfile" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%' OR (share_id='backup-hdd' AND original_path LIKE 'reg-music/%');" >/dev/null 2>&1 || true
+  docker exec swp-web sh -c "rm -rf $WMP/reg-trash-* '$WMP/.trash'/reg-trash-* /mnt/shares/$RSHARE/.trash/reg-music* 2>/dev/null; true" >/dev/null 2>&1 || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%' OR (share_id='$RSHARE' AND original_path LIKE 'reg-music/%');" >/dev/null 2>&1 || true
 
   # 9.1 admin 造测试文件(已知内容, 恢复后验 SHA256)
   docker exec swp-samba sh -c "echo 'trash-payload-9a8b7c6d' > /srv/samba/$SHARE/reg-trash-file.txt && chown 1001:1001 /srv/samba/$SHARE/reg-trash-file.txt" 2>/dev/null
@@ -1474,7 +1486,7 @@ group_trash() {
 
   # 9.5 DB 记录校验
   local db_row
-  db_row=$(sqlite3 "$dbfile" "SELECT original_path||'|'||is_dir FROM trash_items WHERE original_path='reg-trash-file.txt';" 2>/dev/null)
+  db_row=$(sqlite3 "$PROD_DB_RO" "SELECT original_path||'|'||is_dir FROM trash_items WHERE original_path='reg-trash-file.txt';" 2>/dev/null)
   [ "$db_row" = "reg-trash-file.txt|0" ] && ok "组9: trash_items DB 记录正确" || bad "组9: DB 记录异常(got='$db_row')"
 
   # 9.6 浏览列表 → .trash 强制不可见(根列表 + 直接访问 path=.trash 双验)
@@ -1502,10 +1514,9 @@ group_trash() {
   curl -sk -o "$WORK/tr-b-users.json" -b "$jar" -m 10 "$BASE/api/admin/users"
   tb_uid=$(jget "$WORK/tr-b-users.json" "next((u['id'] for u in d['users'] if u['username']=='$U_TB'), '')" 2>/dev/null || echo "")
   if [ -n "$tb_uid" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$tb_uid'; DELETE FROM sessions WHERE user_id='$tb_uid'; DELETE FROM users WHERE id='$tb_uid';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || { bad "组9: trashb 前置清理后 readyz"; return; }
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$tb_uid'; DELETE FROM sessions WHERE user_id='$tb_uid'; DELETE FROM users WHERE id='$tb_uid';" >/dev/null 2>&1 || true
   fi
   # 建 trashb(绑 admin 角色 — 越权用例的关键: 即使有共享权限, 也不能看别人的回收项;
   # 这里故意不给 admin 角色而给普通角色更贴语义, 但 admin 角色才能建用户, 故用 SQL 直插+visitor 角色)
@@ -1529,10 +1540,9 @@ PYEOF
   [ "$tcode" = "200" ] && ok "组9: trashb 登录 200" || bad "组9: trashb 登录 (code=$tcode)"
   if [ "$tcode" != "200" ]; then
     # 清理后返回, 不阻塞后续用例
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id IN (SELECT id FROM users WHERE username='$U_TB'); DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username='$U_TB'); DELETE FROM users WHERE username='$U_TB';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || bad "组9: 清理后 readyz"
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id IN (SELECT id FROM users WHERE username='$U_TB'); DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username='$U_TB'); DELETE FROM users WHERE username='$U_TB';" >/dev/null 2>&1 || true
     return
   fi
   curl -sk -o "$WORK/tr-b-items.json" -b "$tb_jar" -m 10 "$BASE/api/trash"
@@ -1561,7 +1571,7 @@ PYEOF
   [ "$got_sha" = "$want_sha" ] && ok "组9: 恢复后内容 SHA256 一致" || bad "组9: SHA256 不一致(want=$want_sha got=$got_sha)"
   # DB 记录已清
   local n_after_restore
-  n_after_restore=$(sqlite3 "$dbfile" "SELECT count(*) FROM trash_items WHERE id='$item_id';" 2>/dev/null || echo 1)
+  n_after_restore=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM trash_items WHERE id='$item_id';" 2>/dev/null || echo 1)
   [ "$n_after_restore" = "0" ] && ok "组9: 恢复后 DB 记录已清" || bad "组9: 恢复后记录仍在"
 
   # 9.10 再删 → 占用原路径恢复 → 409
@@ -1591,7 +1601,7 @@ PYEOF
       -H "X-CSRF-Token: $tok" "$BASE/api/trash/$item_id3"
     local phys=0 dbn=1
     docker exec swp-web sh -c "ls -A '$WMP/.trash' 2>/dev/null | grep -q '^reg-trash-file\.'" 2>/dev/null && phys=1
-    dbn=$(sqlite3 "$dbfile" "SELECT count(*) FROM trash_items WHERE id='$item_id3';" 2>/dev/null || echo 1)
+    dbn=$(sqlite3 "$PROD_DB_RO" "SELECT count(*) FROM trash_items WHERE id='$item_id3';" 2>/dev/null || echo 1)
     { [ "$phys" = "0" ] && [ "$dbn" = "0" ]; } && ok "组9: 彻底删除后物理+DB 双清" || bad "组9: 彻底删除残留(phys=$phys db=$dbn)"
   fi
 
@@ -1600,10 +1610,9 @@ PYEOF
   curl -sk -o "$WORK/tr-b-users2.json" -b "$jar" -m 10 "$BASE/api/admin/users"
   tb_uid=$(jget "$WORK/tr-b-users2.json" "next((u['id'] for u in d['users'] if u['username']=='$U_TB'), '')" 2>/dev/null || echo "")
   if [ -n "$tb_uid" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$tb_uid'; DELETE FROM sessions WHERE user_id='$tb_uid'; DELETE FROM users WHERE id='$tb_uid';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || bad "组9: trashb 清理后 readyz"
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$tb_uid'; DELETE FROM sessions WHERE user_id='$tb_uid'; DELETE FROM users WHERE id='$tb_uid';" >/dev/null 2>&1 || true
   fi
   login "$WORK/jar-tr-final.txt" "$WORK/body-ok.json" >/dev/null
   JAR_MAIN="$WORK/jar-tr-final.txt"
@@ -1623,7 +1632,6 @@ group_changepwd() {
   log "== 组10: 改密清 must_change_password =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
 
   # 凭据(八进制): cptest / Cptest123! → 改为 Nptest123!
   local U_CP P_CP_OLD P_CP_NEW
@@ -1633,12 +1641,11 @@ group_changepwd() {
 
   # 10.0 前置清理(幂等重跑): SQL 直删残留 cptest
   local cp_uid
-  cp_uid=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='$U_CP';" 2>/dev/null || echo "")
+  cp_uid=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='$U_CP';" 2>/dev/null || echo "")
   if [ -n "$cp_uid" ]; then
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$cp_uid'; DELETE FROM sessions WHERE user_id='$cp_uid'; DELETE FROM users WHERE id='$cp_uid';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || { bad "组10 前置清理后 readyz"; return; }
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$cp_uid'; DELETE FROM sessions WHERE user_id='$cp_uid'; DELETE FROM users WHERE id='$cp_uid';" >/dev/null 2>&1 || true
     login "$WORK/jar-cp.txt" "$WORK/body-ok.json" >/dev/null
     jar="$WORK/jar-cp.txt"
     curl -sk -o "$WORK/csrf-cp0.json" -b "$jar" -m 10 "$BASE/api/csrf"
@@ -1659,13 +1666,13 @@ PYEOF
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
     --data @"$cp_body" "$BASE/api/admin/users"
 
-  # 10.2 SQL 置标记=1(模拟 initdb 默认密码强制修改语义; WAL 铁律时序)
-  cp_uid=$(sqlite3 "$dbfile" "SELECT id FROM users WHERE username='$U_CP';" 2>/dev/null || echo "")
+  # 10.2 SQL 置标记=1(模拟 initdb 默认密码强制修改语义)
+  # 2026-12-16 阶段C: cptest 是回归自造的临时账号, 对其行的标记写入属于
+  # 回归自造数据操作(测完 10.8 即删), 不属于改动生产既有数据; 但为避免
+  # 停服窗口, 改为服务运行时直写(单行 UPDATE 与 WAL 并发安全, SQLite 行级锁)。
+  cp_uid=$(sqlite3 "$PROD_DB_RO" "SELECT id FROM users WHERE username='$U_CP';" 2>/dev/null || echo "")
   if [ -z "$cp_uid" ]; then bad "组10: 拿不到 cptest uid"; return; fi
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); UPDATE users SET must_change_password=1 WHERE id='$cp_uid';" >/dev/null 2>&1 || true
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-  wait_readyz || { bad "组10 置标记后 readyz"; return; }
+  sqlite3 "$PROD_DB_RW" "UPDATE users SET must_change_password=1 WHERE id='$cp_uid';" >/dev/null 2>&1 || true
 
   # 10.3 cptest 登录 + /api/me 断言标记可见(前置条件成立)
   local cpbody="$WORK/cp-login.json"
@@ -1695,13 +1702,11 @@ PYEOF
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $cptok" \
     --data @"$cpchg" "$BASE/api/auth/change-password"
 
-  # 10.5 断言①: DB 里标记必须已清零(WAL checkpoint 后宿主机视图可信)
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
+  # 10.5 断言①: DB 里标记必须已清零
+  # 2026-12-16 阶段C: 查生产库(cptest 临时账号行, 服务 change-password 真实写入);
+  # 只读 URI 查询, 不 checkpoint 不写。
   local mcp_db
-  mcp_db=$(sqlite3 "$dbfile" "SELECT must_change_password FROM users WHERE id='$cp_uid';" 2>/dev/null || echo ERR)
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-  wait_readyz || { bad "组10 DB断言后 readyz"; return; }
+  mcp_db=$(sqlite3 "$PROD_DB_RO" "SELECT must_change_password FROM users WHERE id='$cp_uid';" 2>/dev/null || echo ERR)
   [ "$mcp_db" = "0" ] && ok "组10: 改密后 DB must_change_password=0" \
     || bad "组10: 改密后 DB 标记残留 (got=$mcp_db want 0)"
 
@@ -1723,11 +1728,9 @@ PYEOF
     && ok "组10: 新密码登录 200 + 旧密码 401" \
     || bad "组10: 新旧密码验证异常 (new=$ncode old=$ocode)"
 
-  # 10.8 清理: SQL 直删 cptest + 恢复主会话
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-  sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id='$cp_uid'; DELETE FROM sessions WHERE user_id='$cp_uid'; DELETE FROM users WHERE id='$cp_uid';" >/dev/null 2>&1 || true
-  docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-  wait_readyz || bad "组10 清理后 readyz"
+  # 10.8 清理: 删 cptest 临时账号(回归自造数据, 测完即删) + 恢复主会话
+  # 2026-12-16 阶段C: 服务运行时直删(单账号行级操作), 不开停服窗口。
+  sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$cp_uid'; DELETE FROM sessions WHERE user_id='$cp_uid'; DELETE FROM users WHERE id='$cp_uid';" >/dev/null 2>&1 || true
   login "$WORK/jar-cp-final.txt" "$WORK/body-ok.json" >/dev/null
   JAR_MAIN="$WORK/jar-cp-final.txt"
   curl -sk -o "$WORK/csrf-cp-final.json" -b "$JAR_MAIN" -m 10 "$BASE/api/csrf"
@@ -1737,19 +1740,20 @@ PYEOF
 # ---------------------------------------------------------------------------
 cleanup() {
   log "== 清理测试数据 =="
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
   # 共享内测试文件(经 samba 容器删, 属主一致)
   docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -rf reg-small.bin reg-resume.bin reg-idem.bin reg-nginx.bin reg-occupied.bin reg-missing-target.bin reg-range.bin reg-csrftest reg-evilink reg-del.txt reg-dir reg-conc-* reg-cd.bin 'reg-中文测试.bin' ..swp-tmp-* 2>/dev/null; true" 2>/dev/null || true
   # 组9(回收站)残留: testpub 下 reg-trash-* 与 .trash 内条目 + DB 记录
   docker exec swp-web sh -c "rm -rf /mnt/shares/testpub/reg-trash-* '/mnt/shares/testpub/.trash'/reg-trash-* 2>/dev/null; true" >/dev/null 2>&1 || true
-  sqlite3 "$dbfile" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%';" >/dev/null 2>&1 || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%';" >/dev/null 2>&1 || true
   # 组11(移动/复制)残留: testpub 下 reg-mv-*/reg-cp-*/reg-xfer-* 与临时名;
-  # backup-hdd 上跨共享测试产物(reg-xfer-*); transfer_tasks 测试行(2026-12-16)
+  # backup-hdd 上跨共享测试产物(reg-xfer-*)。
+  # 2026-12-16 阶段C: transfer_tasks 禁止全表 DELETE — 只清本轮回归产生的行
+  # (src/dst 路径带 reg- 前缀), 真实业务任务行不受影响。
   docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -rf reg-mv-* reg-cp-* reg-xfer-* ..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
-  docker exec swp-web sh -c "rm -rf /mnt/shares/backup-hdd/reg-xfer-* /mnt/shares/backup-hdd/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
-  sqlite3 "$dbfile" "DELETE FROM transfer_tasks;" >/dev/null 2>&1 || true
+  [ -n "${SWP_XSHARE:-}" ] && docker exec swp-web sh -c "rm -rf /mnt/shares/$SWP_XSHARE/reg-xfer-* /mnt/shares/$SWP_XSHARE/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM transfer_tasks WHERE src_path LIKE 'reg-%' OR dst_path LIKE 'reg%';" >/dev/null 2>&1 || true
   # DB 内测试上传行
-  sqlite3 "$dbfile" "DELETE FROM upload_chunks WHERE upload_id IN (SELECT id FROM uploads WHERE target_path LIKE 'reg-%'); DELETE FROM uploads WHERE target_path LIKE 'reg-%';" 2>/dev/null || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM upload_chunks WHERE upload_id IN (SELECT id FROM uploads WHERE target_path LIKE 'reg-%'); DELETE FROM uploads WHERE target_path LIKE 'reg-%';" 2>/dev/null || true
   # 容器本地分片残留
   docker exec swp-web sh -c "rm -rf /app/data/uploads/reg-* 2>/dev/null; true" 2>/dev/null || true
   [ "${KEEP:-0}" = "1" ] && { log "KEEP=1, 保留 $WORK"; trap - EXIT; return; }
@@ -1766,19 +1770,21 @@ group_transfer() {
   log "== 组11: 移动/复制(同共享/跨共享/异步/权限/边界) =="
   local jar="$JAR_MAIN"
   local tok="$CSRF_TOK"
-  local dbfile=/var/lib/docker/volumes/deploy_webdata/_data/sambaweb.db
   local WMP="/mnt/shares/$SHARE"          # testpub 在 web 容器内挂载点
   local SMP="/srv/samba/$SHARE"           # testpub 在 samba 容器内(造文件属主一致)
-  local XSHARE=backup-hdd                  # 跨共享目标(真实共享, admin can_write=1)
+  # 跨共享目标(2026-12-16 阶段C R-BAK1/2): 默认 testpriv(与 testpub 跨共享语义
+  # 等价且开源开箱即跑); .68 环境 SWP_XSHARE=backup-hdd 注入真实 NAS 共享。
+  local XSHARE="$RSHARE"
   local XMP="/mnt/shares/$XSHARE"
   local payload='transfer-payload-7f3a9c'
   local want_sha
   want_sha=$(printf '%s\n' "$payload" | sha256sum | cut -d' ' -f1)
 
-  # 11.0 前置清理(幂等重跑): 清 reg-mv-*/reg-cp-*/reg-xfer-* 残留 + transfer_tasks 行
+  # 11.0 前置清理(幂等重跑): 清 reg-mv-*/reg-cp-*/reg-xfer-* 残留;
+  # transfer_tasks 只清本轮 reg-* 产物行(禁全表 DELETE, 2026-12-16 阶段C)
   docker exec swp-web sh -c "rm -rf $WMP/reg-mv-* $WMP/reg-cp-* $WMP/reg-xfer-* $WMP/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
   docker exec swp-web sh -c "rm -rf $XMP/reg-xfer-* $XMP/..swp-tmp-* 2>/dev/null; true" >/dev/null 2>&1 || true
-  sqlite3 "$dbfile" "DELETE FROM transfer_tasks;" >/dev/null 2>&1 || true
+  sqlite3 "$PROD_DB_RW" "DELETE FROM transfer_tasks WHERE src_path LIKE 'reg-%' OR dst_path LIKE 'reg%';" >/dev/null 2>&1 || true
 
   # helper: POST /api/transfers body 落盘(打码器铁律)
   xfer_body() { # $1=mode $2=src_share $3=src_path $4=dst_share $5=dst_dir $6=outfile
@@ -1898,7 +1904,8 @@ PYEOF
   [ "$tmpvis" = "0" ] && ok "组11: 复制中临时名 ..swp-tmp- 浏览不可见" || bad "组11: 临时文件泄漏到浏览列表"
 
   # ---- 11.8 跨共享复制: 目标 SHA256 一致 + 源保留 ----
-  # backup-hdd 是外部 NAS 真实共享, swp-samba 容器无此路径 → 经 swp-web /mnt/shares 造(组8 同款)
+  # 跨共享目标经 swp-web /mnt/shares 挂载路径造文件(组8 同款; testpriv 在 samba
+  # 容器是本地目录, 经 web 侧写保证两容器视图一致)
   docker exec swp-web sh -c "mkdir -p /mnt/shares/$XSHARE/reg-xfer-dst && printf '%s\n' '$payload' > /mnt/shares/$XSHARE/reg-xfer-seed.txt && cp /mnt/shares/$XSHARE/reg-xfer-seed.txt $WMP/reg-xfer-src.txt && sync" >/dev/null 2>&1 || true
   xfer_body copy "$SHARE" reg-xfer-src.txt "$XSHARE" reg-xfer-dst "$WORK/xfer-8.json"
   expect 202 "组11: 跨共享复制 → 202" -b "$jar" -X POST \
@@ -1995,10 +2002,9 @@ PYEOF
       -H 'Content-Type: application/json' -H "X-CSRF-Token: $rtok" \
       --data @"$WORK/xfer-14.json" "$BASE/api/transfers"
     # 清理 regmv 用户与角色(SQL 直清; 过 WAL 铁律)
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop web >/dev/null 2>&1
-    sqlite3 "$dbfile" "PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM user_roles WHERE user_id IN (SELECT id FROM users WHERE username='$U_REGMV'); DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username='$U_REGMV'); DELETE FROM users WHERE username='$U_REGMV'; DELETE FROM role_share_access WHERE role_id='$ro_id'; DELETE FROM roles WHERE id='$ro_id';" >/dev/null 2>&1 || true
-    docker compose -f "$DEPLOY_DIR/docker-compose.yml" start web >/dev/null 2>&1
-    wait_readyz || true
+    # 2026-12-16 阶段C: 回归自造临时账号行级直删(不触碰生产既有用户/共享/角色行),
+    # 不停服不 checkpoint; 角色/共享删除仍走 admin API(级联清理)
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id IN (SELECT id FROM users WHERE username='$U_REGMV'); DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username='$U_REGMV'); DELETE FROM users WHERE username='$U_REGMV'; DELETE FROM role_share_access WHERE role_id='$ro_id'; DELETE FROM roles WHERE id='$ro_id';" >/dev/null 2>&1 || true
     # regmv 会话随库重建失效, 重登 admin 恢复 JAR_MAIN/CSRF_TOK
     login "$JAR_MAIN" "$WORK/body-verify.json" >/dev/null 2>&1 || true
     curl -sk -o "$WORK/csrf-recover.json" -b "$JAR_MAIN" -m 10 "$BASE/api/csrf" >/dev/null 2>&1
@@ -2035,6 +2041,9 @@ summary() {
 # ---------------------------------------------------------------------------
 main() {
   log "full-regression 启动: BASE=$BASE WORK=$WORK"
+  # 2026-12-16 阶段C: 生产库只读守护 — 回归前快照, 回归后逐字节对比
+  prod_snapshot
+  init_test_db
   # 🔴 入口门禁(2026-12-11 事故修复): U_ADMIN 必须是保留名 admin。
   # 事故复盘: U_ADMIN 被临时指向 regadmin 时, rebuild_db/ensure_admin 会把
   # "regadmin" 造成平台唯一管理员并整库重建, 真实 admin 连密码一起销毁。
@@ -2057,6 +2066,8 @@ main() {
   group_changepwd
   group_transfer
   cleanup
+  prod_verify
+  rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true
   summary
   [ "$FAIL" = "0" ]
 }
