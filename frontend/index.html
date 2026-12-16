@@ -16,7 +16,7 @@
             var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
             theme = dark ? 'dark' : 'light'
           }
-          if (theme !== 'business' && theme !== 'dark' && theme !== 'light' && theme !== 'synthwave') {
+          if (theme !== 'business' && theme !== 'dark' && theme !== 'light') {
             theme = 'business'
           }
           document.documentElement.setAttribute('data-theme', theme)

@@ -402,7 +402,7 @@ export default function FilesPage() {
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={!!uploading && uploading.state === 'uploading'}
-            className="btn btn-success btn-sm shrink-0 gap-1 whitespace-nowrap"
+            className="btn btn-primary btn-sm shrink-0 gap-1 whitespace-nowrap"
           >
             <Icon name="download" className="h-3.5 w-3.5 rotate-180" />
             上传文件

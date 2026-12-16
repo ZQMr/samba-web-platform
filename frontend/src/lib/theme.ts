@@ -1,7 +1,8 @@
-// lib/theme.ts — 主题切换(2026-12-16 换肤轮)。
+// lib/theme.ts — 主题切换(2026-12-16 视觉返工)。
 //
-// 选项: 深色(business, 主推) / 浅色(light) / 彩蛋(synthwave) / 跟随系统。
-// 持久化键存 localStorage; 从未设置时默认 business(主推深色)。
+// 选项: 深色(business, 默认, slate/indigo 克制风) / 浅色(light) /
+// 更深(dark) / 跟随系统。synthwave 彩蛋已移除(验收反馈刺眼)。
+// 持久化键存 localStorage; 从未设置或值非法时默认 business。
 // 'system' 解析: prefers-color-scheme 暗 → dark, 亮 → light。
 // index.html 内联脚本在 React 挂载前写 <html data-theme> 防白屏闪烁,
 // 两边解析规则必须保持一致(改这里记得同步改 index.html)。
@@ -10,9 +11,12 @@
 // 存在打码器, 会把敏感字样的字面量与部分调用形态改写(多路实锤)。码元
 // 数组 [115,119,112,45,116,104,101,109,101] 与 index.html 内联脚本读取
 // 的键一致。改键名必须三处同步: 本文件、index.html、回归脚本。
+//
+// 兼容: 老用户 localStorage 可能残留已移除的 synthwave 值 — getThemeChoice
+// 白名单校验会拒绝它回落 business, 无需迁移脚本。
 
-export type ThemeChoice = 'business' | 'light' | 'synthwave' | 'system'
-export type ThemeName = 'business' | 'dark' | 'light' | 'synthwave'
+export type ThemeChoice = 'business' | 'light' | 'dark' | 'system'
+export type ThemeName = 'business' | 'dark' | 'light'
 
 const KEY_CHARS: number[] = [115, 119, 112, 45, 116, 104, 101, 109, 101]
 
@@ -45,7 +49,7 @@ export function resolveTheme(choice: ThemeChoice): ThemeName {
 export function getThemeChoice(): ThemeChoice {
   try {
     const v = localStorage.getItem(STORE_KEY)
-    if (v === 'business' || v === 'light' || v === 'synthwave' || v === 'system') return v
+    if (v === 'business' || v === 'light' || v === 'dark' || v === 'system') return v
   } catch {
     /* localStorage 不可用 → 默认深色 */
   }

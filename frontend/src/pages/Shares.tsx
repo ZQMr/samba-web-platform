@@ -85,61 +85,96 @@ export default function SharesPage() {
         />
       )}
 
-      <main className="mx-auto max-w-3xl p-4 md:p-6">
+      <main className="mx-auto max-w-7xl px-4 py-6 md:px-6">
         {loading && (
           <div className="flex items-center justify-center gap-2 py-12 opacity-60">
             <span className="loading loading-spinner loading-sm"></span>
             加载中…
           </div>
         )}
-        {error && <div className="alert alert-error mb-4 text-sm"><span className="break-all">{error}</span></div>}
+        {error && (
+          <div className="alert alert-error mb-4 text-sm">
+            <span className="break-all">{error}</span>
+          </div>
+        )}
         {!loading && !error && shares.length === 0 && (
           <div className="py-12 text-center opacity-60">
             <Icon name="server" className="mx-auto mb-2 h-8 w-8" />
             暂无可见共享
           </div>
         )}
-        <div className="space-y-3">
+        {/* 视觉返工(2026-12-16): 窄列单排 → 响应式网格(1/2/3 列), 卡片层次重做 */}
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {shares.map((s) => (
-            <div key={s.share_id} className="card border border-base-200 bg-base-100 p-4 shadow-sm">
-              {/* 移动端改造: flex-wrap 允许徽章组换行堆叠; min-w-0 防长路径撑破 */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0 flex-1 basis-full sm:basis-auto">
-                  <div className="flex items-center gap-2">
-                    <Icon name="server" className="h-5 w-5 shrink-0 text-primary" />
-                    <span className="break-all font-medium">{s.name}</span>
-                  </div>
-                  <div className="break-all text-sm opacity-60">
-                    {s.share_id} · {s.mount_point}
+            <div
+              key={s.share_id}
+              className="flex flex-col rounded-xl border border-base-200 bg-base-100 p-4 shadow-sm transition hover:border-base-300"
+            >
+              {/* 顶部: 图标+名称 + 状态/权限徽章 */}
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-base-200 text-primary">
+                    <Icon name="server" className="h-4.5 w-4.5" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate font-medium" title={s.name}>{s.name}</div>
+                    <div className="truncate text-xs opacity-60" title={`${s.share_id} · ${s.mount_point}`}>
+                      {s.share_id} · {s.mount_point}
+                    </div>
                   </div>
                 </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {s.read_only && (
-                  <span className="badge badge-ghost badge-sm whitespace-nowrap">只读</span>
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                  {s.read_only && (
+                    <span className="badge badge-ghost badge-sm whitespace-nowrap">只读</span>
+                  )}
+                  {!s.read_only && !s.can_write && s.online && (
+                    <span
+                      className="badge badge-warning badge-outline badge-sm whitespace-nowrap"
+                      title="共享可浏览但当前账号无写权限"
+                    >
+                      只读(无写权限)
+                    </span>
+                  )}
+                  {/* 在线状态: 圆点 + 文字(在线=绿点, 离线=红点) */}
+                  <span
+                    className={`badge badge-sm gap-1 whitespace-nowrap ${
+                      s.online ? 'badge-success badge-outline' : 'badge-error badge-outline'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-1.5 w-1.5 rounded-full ${s.online ? 'bg-success' : 'bg-error'}`}
+                    />
+                    {s.online ? '在线' : '离线'}
+                  </span>
+                </div>
+              </div>
+
+              {/* 中部: 容量(在线且有用量时) */}
+              <div className="mt-3 min-h-[3rem]">
+                {s.online && s.disk_usage ? (
+                  <CapacityBar usage={s.disk_usage} />
+                ) : (
+                  <div className="pt-1 text-xs opacity-50">
+                    {s.online ? '容量信息获取中…' : '共享离线，容量未知'}
+                  </div>
                 )}
-                {!s.read_only && !s.can_write && s.online && (
-                  <span className="badge badge-warning badge-outline badge-sm whitespace-nowrap" title="共享可浏览但当前账号无写权限">只读(无写权限)</span>
-                )}
-                {/* 在线状态: 圆点 + 文字(在线=绿点, 离线=红点) */}
-                <span className={`badge badge-sm gap-1 whitespace-nowrap ${s.online ? 'badge-success badge-outline' : 'badge-error'}`}>
-                  <span className={`inline-block h-1.5 w-1.5 rounded-full ${s.online ? 'bg-success' : 'bg-error'}`} />
-                  {s.online ? '在线' : '离线'}
-                </span>
-                {s.online && (
+              </div>
+
+              {/* 底部: 主按钮(右对齐, 克制 indigo) */}
+              <div className="mt-3 flex justify-end border-t border-base-200 pt-3">
+                {s.online ? (
                   <button
-                    onClick={() => window.location.href = `/files/${s.share_id}`}
-                    className="btn btn-primary btn-sm shrink-0 whitespace-nowrap"
+                    onClick={() => (window.location.href = `/files/${s.share_id}`)}
+                    className="btn btn-primary btn-sm whitespace-nowrap"
                   >
                     浏览文件
                   </button>
+                ) : (
+                  <button className="btn btn-ghost btn-sm whitespace-nowrap" disabled>
+                    不可用
+                  </button>
                 )}
-                </div>
               </div>
-              {s.online && s.disk_usage && (
-                <div className="mt-3">
-                  <CapacityBar usage={s.disk_usage} />
-                </div>
-              )}
             </div>
           ))}
         </div>
