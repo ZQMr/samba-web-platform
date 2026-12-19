@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, ShareView } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { getViewMode, setViewMode, ViewMode } from '../lib/view'
+import { formatBytes } from '../lib/format'
 import AppHeader from '../components/AppHeader'
 import CapacityBar from '../components/CapacityBar'
 import ChangePasswordModal from '../components/ChangePasswordModal'
@@ -66,8 +67,30 @@ export default function SharesPage() {
   // 容量条每 5s 自动刷新(2026-12-13): 平台外增删文件后无需手动刷新页面。
   useSharesUsagePolling(shares.length, setShares)
 
+  // 轻量统计(纯前端汇总, 不新增后端): 在线数/总容量/已用/剩余。
+  // disk_usage 为 null(离线盘)的跳过; 全 null 时 hasUsage=false, 容量显示 --。
+  const stats = useMemo(() => {
+    let online = 0
+    let total = 0
+    let used = 0
+    let free = 0
+    let hasUsage = false
+    for (const s of shares) {
+      if (s.online) online += 1
+      const u = s.disk_usage
+      if (u && u.total_bytes > 0) {
+        hasUsage = true
+        total += u.total_bytes
+        used += u.used_bytes
+        free += u.free_bytes
+      }
+    }
+    return { online, total, used, free, hasUsage }
+  }, [shares])
+
   return (
-    <div className="min-h-screen bg-base-100">
+    <div className="shares-shell relative min-h-screen">
+      <div className="shares-grid pointer-events-none absolute inset-0" aria-hidden="true" />
       <AppHeader title="共享列表" onChangePwd={() => setShowChangePwd(true)} />
 
       {/* 默认密码强制修改弹窗(不可取消, 只能改密或登出) */}
@@ -93,16 +116,21 @@ export default function SharesPage() {
         />
       )}
 
-      <main className="mx-auto max-w-7xl px-4 py-6 md:px-6">
-        {/* 视图切换工具条(2026-12-19): 标题右侧, 两个图标按钮, 当前模式高亮 */}
-        <div className="mb-4 flex items-center justify-between gap-2">
-          <div className="text-sm opacity-60">
-            {view === 'grid' ? '网格视图' : '列表视图'} · {shares.length} 个共享
+      <main className="relative mx-auto max-w-7xl px-4 py-6 md:px-6">
+        {/* 标题区 + 视图切换(分段控件) */}
+        <div className="mb-4 flex flex-col gap-3 md:mb-5 md:flex-row md:items-end md:justify-between">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2.5">
+              <span className="shares-title-dot" aria-hidden="true" />
+              <h2 className="whitespace-nowrap text-xl font-bold tracking-tight md:text-2xl">共享列表</h2>
+            </div>
+            <p className="mt-1.5 text-sm opacity-60">局域网存储概览 · 已连接 {shares.length} 个共享</p>
           </div>
-          <div className="flex shrink-0 items-center gap-1" role="group" aria-label="视图切换">
+          {/* 分段控件: 网格/列表; 切换走 switchView, 视图持久化行为不变 */}
+          <div className="shares-seg shrink-0 self-start md:self-auto" role="group" aria-label="视图切换">
             <button
               onClick={() => switchView('grid')}
-              className={`btn btn-sm gap-1 whitespace-nowrap ${view === 'grid' ? 'btn-primary' : 'btn-ghost'}`}
+              className={`shares-seg-btn ${view === 'grid' ? 'shares-seg-btn-active' : ''}`}
               aria-label="网格视图"
               aria-pressed={view === 'grid'}
               title="网格视图"
@@ -112,7 +140,7 @@ export default function SharesPage() {
             </button>
             <button
               onClick={() => switchView('list')}
-              className={`btn btn-sm gap-1 whitespace-nowrap ${view === 'list' ? 'btn-primary' : 'btn-ghost'}`}
+              className={`shares-seg-btn ${view === 'list' ? 'shares-seg-btn-active' : ''}`}
               aria-label="列表视图"
               aria-pressed={view === 'list'}
               title="列表视图"
@@ -122,37 +150,81 @@ export default function SharesPage() {
             </button>
           </div>
         </div>
+
+        {/* 轻量统计条(纯前端汇总, 不新增后端): 总数/在线/总容量/已用/剩余;
+            disk_usage 为 null 的跳过, 全 null 时容量显示 -- */}
+        {!loading && !error && shares.length > 0 && (
+          <div className="shares-statbar mb-5">
+            <div className="shares-statbar-cell">
+              <span className="shares-statbar-label">共享总数</span>
+              <span className="shares-statbar-value tabular-nums">{shares.length}</span>
+            </div>
+            <div className="shares-statbar-divider" aria-hidden="true" />
+            <div className="shares-statbar-cell">
+              <span className="shares-statbar-label">在线</span>
+              <span className="shares-statbar-value tabular-nums">
+                <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle ${stats.online > 0 ? 'bg-success' : 'bg-base-300'}`} />
+                {stats.online} / {shares.length}
+              </span>
+            </div>
+            {stats.hasUsage ? (
+              <>
+                <div className="shares-statbar-divider" aria-hidden="true" />
+                <div className="shares-statbar-cell">
+                  <span className="shares-statbar-label">总容量</span>
+                  <span className="shares-statbar-value tabular-nums">{formatBytes(stats.total)}</span>
+                </div>
+                <div className="shares-statbar-divider" aria-hidden="true" />
+                <div className="shares-statbar-cell">
+                  <span className="shares-statbar-label">已用</span>
+                  <span className="shares-statbar-value tabular-nums">{formatBytes(stats.used)}</span>
+                </div>
+                <div className="shares-statbar-divider" aria-hidden="true" />
+                <div className="shares-statbar-cell">
+                  <span className="shares-statbar-label">剩余</span>
+                  <span className="shares-statbar-value tabular-nums">{formatBytes(stats.free)}</span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="shares-statbar-divider" aria-hidden="true" />
+                <div className="shares-statbar-cell">
+                  <span className="shares-statbar-label">容量</span>
+                  <span className="shares-statbar-value tabular-nums">--</span>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         {loading && (
-          <div className="flex items-center justify-center gap-2 py-12 opacity-60">
+          <div className="shares-state">
             <span className="loading loading-spinner loading-sm"></span>
             加载中…
           </div>
         )}
         {error && (
-          <div className="alert alert-error mb-4 text-sm">
+          <div className="shares-error mb-4" role="alert">
             <span className="break-all">{error}</span>
           </div>
         )}
         {!loading && !error && shares.length === 0 && (
-          <div className="py-12 text-center opacity-60">
-            <Icon name="server" className="mx-auto mb-2 h-8 w-8" />
+          <div className="shares-state">
+            <Icon name="server" className="h-8 w-8" />
             暂无可见共享
           </div>
         )}
-        {/* 视觉返工(2026-12-16): 窄列单排 → 响应式网格(1/2/3 列), 卡片层次重做 */}
-        {/* 视图切换(2026-12-19): grid=现有卡片网格; list=一行一个横条铺满容器 */}
+
+        {/* 网格(1/2/3 列) / 列表(横条) — 视图切换功能与持久化不变 */}
         <div className={view === 'grid' ? 'grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3' : 'flex flex-col gap-3'}>
           {shares.map((s) => (
             view === 'grid' ? (
-            <div
-              key={s.share_id}
-              className="flex flex-col rounded-xl border border-base-200 bg-base-100 p-4 shadow-sm transition hover:border-base-300"
-            >
-              {/* 顶部: 图标+名称 + 状态/权限徽章 */}
+            <div key={s.share_id} className="shares-card flex flex-col p-4">
+              {/* 顶部: 图标容器+名称 + 状态/权限 */}
               <div className="flex items-start justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-base-200 text-primary">
-                    <Icon name="server" className="h-4.5 w-4.5" />
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="shares-icon h-10 w-10">
+                    <Icon name="database" className="h-5 w-5" />
                   </span>
                   <div className="min-w-0">
                     <div className="truncate font-medium" title={s.name}>{s.name}</div>
@@ -163,30 +235,19 @@ export default function SharesPage() {
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
                   {s.read_only && (
-                    <span className="badge badge-ghost badge-sm whitespace-nowrap">只读</span>
+                    <span className="shares-tag">只读</span>
                   )}
                   {!s.read_only && !s.can_write && s.online && (
-                    <span
-                      className="badge badge-warning badge-outline badge-sm whitespace-nowrap"
-                      title="共享可浏览但当前账号无写权限"
-                    >
+                    <span className="shares-tag shares-tag-warn" title="共享可浏览但当前账号无写权限">
                       只读(无写权限)
                     </span>
                   )}
-                  {/* 在线状态: 圆点 + 文字(在线=绿点, 离线=红点) */}
-                  <span
-                    className={`badge badge-sm gap-1 whitespace-nowrap ${
-                      s.online ? 'badge-success badge-outline' : 'badge-error badge-outline'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-1.5 w-1.5 rounded-full ${s.online ? 'bg-success' : 'bg-error'}`}
-                    />
+                  <span className={`shares-status ${s.online ? 'shares-status-online' : 'shares-status-offline'}`}>
+                    <span className="shares-status-dot" />
                     {s.online ? '在线' : '离线'}
                   </span>
                 </div>
               </div>
-
               {/* 中部: 容量(在线且有用量时) */}
               <div className="mt-3 min-h-[3rem]">
                 {s.online && s.disk_usage ? (
@@ -197,33 +258,29 @@ export default function SharesPage() {
                   </div>
                 )}
               </div>
-
-              {/* 底部: 主按钮(右对齐, 克制 indigo) */}
-              <div className="mt-3 flex justify-end border-t border-base-200 pt-3">
+              {/* 底部: 浏览按钮(主按钮降一级, 克制) */}
+              <div className="shares-hr mt-3 flex justify-end pt-3">
                 {s.online ? (
                   <button
                     onClick={() => (window.location.href = `/files/${s.share_id}`)}
-                    className="btn btn-primary btn-sm whitespace-nowrap"
+                    className="shares-browse"
                   >
                     浏览文件
                   </button>
                 ) : (
-                  <button className="btn btn-ghost btn-sm whitespace-nowrap" disabled>
+                  <button className="shares-browse-ghost" disabled>
                     不可用
                   </button>
                 )}
               </div>
             </div>
             ) : (
-            /* list 横条: 左图标+名称+路径 | 中状态徽章 | 右容量条+浏览按钮; 窄屏自动堆叠 */
-            <div
-              key={s.share_id}
-              className="flex flex-col gap-3 rounded-xl border border-base-200 bg-base-100 p-4 shadow-sm transition hover:border-base-300 md:flex-row md:items-center md:gap-4"
-            >
-              {/* 左: 图标 + 名称 + 挂载路径 */}
+            /* list 横条: 左图标+名称+路径 | 中状态/权限 | 右容量条+浏览按钮; 窄屏自动堆叠 */
+            <div key={s.share_id} className="shares-card flex flex-col gap-3 p-4 md:flex-row md:items-center md:gap-4">
+              {/* 左: 图标容器 + 名称 + 挂载路径 */}
               <div className="flex min-w-0 items-center gap-3 md:w-64 md:shrink-0">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-base-200 text-primary">
-                  <Icon name="server" className="h-4.5 w-4.5" />
+                <span className="shares-icon h-10 w-10">
+                  <Icon name="database" className="h-5 w-5" />
                 </span>
                 <div className="min-w-0">
                   <div className="truncate font-medium" title={s.name}>{s.name}</div>
@@ -232,32 +289,21 @@ export default function SharesPage() {
                   </div>
                 </div>
               </div>
-
-              {/* 中: 状态/权限徽章 */}
+              {/* 中: 状态/权限 */}
               <div className="flex shrink-0 flex-wrap items-center gap-1 md:w-40">
                 {s.read_only && (
-                  <span className="badge badge-ghost badge-sm whitespace-nowrap">只读</span>
+                  <span className="shares-tag">只读</span>
                 )}
                 {!s.read_only && !s.can_write && s.online && (
-                  <span
-                    className="badge badge-warning badge-outline badge-sm whitespace-nowrap"
-                    title="共享可浏览但当前账号无写权限"
-                  >
+                  <span className="shares-tag shares-tag-warn" title="共享可浏览但当前账号无写权限">
                     只读(无写权限)
                   </span>
                 )}
-                <span
-                  className={`badge badge-sm gap-1 whitespace-nowrap ${
-                    s.online ? 'badge-success badge-outline' : 'badge-error badge-outline'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-1.5 w-1.5 rounded-full ${s.online ? 'bg-success' : 'bg-error'}`}
-                  />
+                <span className={`shares-status ${s.online ? 'shares-status-online' : 'shares-status-offline'}`}>
+                  <span className="shares-status-dot" />
                   {s.online ? '在线' : '离线'}
                 </span>
               </div>
-
               {/* 右: 容量条(占满剩余宽度) + 浏览按钮 */}
               <div className="flex min-w-0 flex-1 items-center gap-3">
                 <div className="min-w-0 flex-1">
@@ -272,12 +318,12 @@ export default function SharesPage() {
                 {s.online ? (
                   <button
                     onClick={() => (window.location.href = `/files/${s.share_id}`)}
-                    className="btn btn-primary btn-sm shrink-0 whitespace-nowrap"
+                    className="shares-browse"
                   >
                     浏览文件
                   </button>
                 ) : (
-                  <button className="btn btn-ghost btn-sm shrink-0 whitespace-nowrap" disabled>
+                  <button className="shares-browse-ghost" disabled>
                     不可用
                   </button>
                 )}

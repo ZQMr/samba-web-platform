@@ -30,7 +30,7 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
     'flex w-full items-center gap-2 whitespace-nowrap rounded px-3 py-2 text-left text-sm hover:bg-base-200'
 
   return (
-    <header className="sticky top-0 z-40 border-b border-base-200 bg-base-100/80 backdrop-blur-md">
+    <header className="shares-header sticky top-0 z-40">
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-3 md:px-6 md:py-4">
         {/* 左: 返回按钮 + 标题 + 附加元素 */}
         <div className="flex min-w-0 items-center gap-2 md:gap-4">
@@ -105,7 +105,7 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
 
       {/* 手机端抽屉(条目横排, 点击即关) */}
       {open && (
-        <div className="border-t border-base-200 bg-base-100 px-4 py-3 md:hidden">
+        <div className="shares-drawer px-4 py-3 md:hidden">
           <nav className="flex flex-col gap-1">
             <Link to="/shares" onClick={close} className={itemCls}>
               <Icon name="server" className="h-4 w-4 shrink-0" />

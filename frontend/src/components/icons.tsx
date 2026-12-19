@@ -28,6 +28,7 @@ export type IconName =
   | 'server'
   | 'grid'
   | 'list'
+  | 'database'
 
 const PATHS: Record<IconName, ReactNode> = {
   trash: (
@@ -132,6 +133,13 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <path d="M8 6h13M8 12h13M8 18h13" />
       <path d="M3 6h.01M3 12h.01M3 18h.01" />
+    </>
+  ),
+  database: (
+    <>
+      <ellipse cx="12" cy="5" rx="9" ry="3" />
+      <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
+      <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
     </>
   ),
 }
