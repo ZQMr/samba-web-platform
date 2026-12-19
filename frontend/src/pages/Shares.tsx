@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, ShareView } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import { getViewMode, setViewMode, ViewMode } from '../lib/view'
 import AppHeader from '../components/AppHeader'
 import CapacityBar from '../components/CapacityBar'
 import ChangePasswordModal from '../components/ChangePasswordModal'
@@ -36,7 +37,14 @@ export default function SharesPage() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [showChangePwd, setShowChangePwd] = useState(false)
+  // 视图模式(2026-12-19): grid(默认)/list 横条, localStorage 持久化, 非法值回落 grid
+  const [view, setView] = useState<ViewMode>(() => getViewMode())
   const { user, refresh } = useAuth()
+
+  const switchView = (mode: ViewMode) => {
+    setView(mode)
+    setViewMode(mode)
+  }
 
   // 默认密码强制修改(2026-12-11): must_change_password=1 → 进页面即弹改密框,
   // 不改完不消失(只能改密或登出)。
@@ -86,6 +94,34 @@ export default function SharesPage() {
       )}
 
       <main className="mx-auto max-w-7xl px-4 py-6 md:px-6">
+        {/* 视图切换工具条(2026-12-19): 标题右侧, 两个图标按钮, 当前模式高亮 */}
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <div className="text-sm opacity-60">
+            {view === 'grid' ? '网格视图' : '列表视图'} · {shares.length} 个共享
+          </div>
+          <div className="flex shrink-0 items-center gap-1" role="group" aria-label="视图切换">
+            <button
+              onClick={() => switchView('grid')}
+              className={`btn btn-sm gap-1 whitespace-nowrap ${view === 'grid' ? 'btn-primary' : 'btn-ghost'}`}
+              aria-label="网格视图"
+              aria-pressed={view === 'grid'}
+              title="网格视图"
+            >
+              <Icon name="grid" className="h-4 w-4" />
+              <span className="hidden whitespace-nowrap sm:inline">网格</span>
+            </button>
+            <button
+              onClick={() => switchView('list')}
+              className={`btn btn-sm gap-1 whitespace-nowrap ${view === 'list' ? 'btn-primary' : 'btn-ghost'}`}
+              aria-label="列表视图"
+              aria-pressed={view === 'list'}
+              title="列表视图"
+            >
+              <Icon name="list" className="h-4 w-4" />
+              <span className="hidden whitespace-nowrap sm:inline">列表</span>
+            </button>
+          </div>
+        </div>
         {loading && (
           <div className="flex items-center justify-center gap-2 py-12 opacity-60">
             <span className="loading loading-spinner loading-sm"></span>
@@ -104,8 +140,10 @@ export default function SharesPage() {
           </div>
         )}
         {/* 视觉返工(2026-12-16): 窄列单排 → 响应式网格(1/2/3 列), 卡片层次重做 */}
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {/* 视图切换(2026-12-19): grid=现有卡片网格; list=一行一个横条铺满容器 */}
+        <div className={view === 'grid' ? 'grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3' : 'flex flex-col gap-3'}>
           {shares.map((s) => (
+            view === 'grid' ? (
             <div
               key={s.share_id}
               className="flex flex-col rounded-xl border border-base-200 bg-base-100 p-4 shadow-sm transition hover:border-base-300"
@@ -176,6 +214,76 @@ export default function SharesPage() {
                 )}
               </div>
             </div>
+            ) : (
+            /* list 横条: 左图标+名称+路径 | 中状态徽章 | 右容量条+浏览按钮; 窄屏自动堆叠 */
+            <div
+              key={s.share_id}
+              className="flex flex-col gap-3 rounded-xl border border-base-200 bg-base-100 p-4 shadow-sm transition hover:border-base-300 md:flex-row md:items-center md:gap-4"
+            >
+              {/* 左: 图标 + 名称 + 挂载路径 */}
+              <div className="flex min-w-0 items-center gap-3 md:w-64 md:shrink-0">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-base-200 text-primary">
+                  <Icon name="server" className="h-4.5 w-4.5" />
+                </span>
+                <div className="min-w-0">
+                  <div className="truncate font-medium" title={s.name}>{s.name}</div>
+                  <div className="truncate text-xs opacity-60" title={`${s.share_id} · ${s.mount_point}`}>
+                    {s.share_id} · {s.mount_point}
+                  </div>
+                </div>
+              </div>
+
+              {/* 中: 状态/权限徽章 */}
+              <div className="flex shrink-0 flex-wrap items-center gap-1 md:w-40">
+                {s.read_only && (
+                  <span className="badge badge-ghost badge-sm whitespace-nowrap">只读</span>
+                )}
+                {!s.read_only && !s.can_write && s.online && (
+                  <span
+                    className="badge badge-warning badge-outline badge-sm whitespace-nowrap"
+                    title="共享可浏览但当前账号无写权限"
+                  >
+                    只读(无写权限)
+                  </span>
+                )}
+                <span
+                  className={`badge badge-sm gap-1 whitespace-nowrap ${
+                    s.online ? 'badge-success badge-outline' : 'badge-error badge-outline'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-1.5 w-1.5 rounded-full ${s.online ? 'bg-success' : 'bg-error'}`}
+                  />
+                  {s.online ? '在线' : '离线'}
+                </span>
+              </div>
+
+              {/* 右: 容量条(占满剩余宽度) + 浏览按钮 */}
+              <div className="flex min-w-0 flex-1 items-center gap-3">
+                <div className="min-w-0 flex-1">
+                  {s.online && s.disk_usage ? (
+                    <CapacityBar usage={s.disk_usage} />
+                  ) : (
+                    <div className="text-xs opacity-50">
+                      {s.online ? '容量信息获取中…' : '共享离线，容量未知'}
+                    </div>
+                  )}
+                </div>
+                {s.online ? (
+                  <button
+                    onClick={() => (window.location.href = `/files/${s.share_id}`)}
+                    className="btn btn-primary btn-sm shrink-0 whitespace-nowrap"
+                  >
+                    浏览文件
+                  </button>
+                ) : (
+                  <button className="btn btn-ghost btn-sm shrink-0 whitespace-nowrap" disabled>
+                    不可用
+                  </button>
+                )}
+              </div>
+            </div>
+            )
           ))}
         </div>
       </main>
