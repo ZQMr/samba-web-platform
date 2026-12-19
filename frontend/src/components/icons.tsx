@@ -26,6 +26,8 @@ export type IconName =
   | 'download'
   | 'play'
   | 'server'
+  | 'grid'
+  | 'list'
 
 const PATHS: Record<IconName, ReactNode> = {
   trash: (
@@ -116,6 +118,20 @@ const PATHS: Record<IconName, ReactNode> = {
       <rect x="2" y="3" width="20" height="7" rx="2" />
       <rect x="2" y="14" width="20" height="7" rx="2" />
       <path d="M6 6.5h.01M6 17.5h.01" />
+    </>
+  ),
+  grid: (
+    <>
+      <rect x="3" y="3" width="7" height="7" rx="1" />
+      <rect x="14" y="3" width="7" height="7" rx="1" />
+      <rect x="3" y="14" width="7" height="7" rx="1" />
+      <rect x="14" y="14" width="7" height="7" rx="1" />
+    </>
+  ),
+  list: (
+    <>
+      <path d="M8 6h13M8 12h13M8 18h13" />
+      <path d="M3 6h.01M3 12h.01M3 18h.01" />
     </>
   ),
 }
