@@ -5,6 +5,9 @@ export interface DiskUsage {
   total_bytes: number
   used_bytes: number
   free_bytes: number
+  // 底层存储池标识(2026-12-21): 后端解析结果, 统计条据此对同池共享去重。
+  // 空/缺失 = 无法可靠区分, 该共享各自独立计入。
+  pool_key?: string
 }
 
 export interface ShareView {
@@ -14,6 +17,7 @@ export interface ShareView {
   read_only: boolean
   online: boolean
   can_write: boolean
+  storage_pool?: string
   disk_usage?: DiskUsage
 }
 

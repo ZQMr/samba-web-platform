@@ -2287,6 +2287,161 @@ PYEOF
   log "组12 完成"
 }
 
+# ---------------------------------------------------------------------------
+# 用例组 13: 容量统计条存储池去重(2026-12-21) — 前端汇总纯函数单测 + pool_key API 契约
+# 铁律: 本组全只读(仅 GET), 不造文件、不写库、不动共享; 会话本组重建(前组铁律)。
+#       单测走 esbuild bundle + node 断言(前端 node_modules/.bin 已具备, 零新依赖);
+#       API 断言环境自适应: 不存在的共享自动走"跳过/一致"分支(开源用户开箱即跑)。
+# ---------------------------------------------------------------------------
+group_usage_pool() {
+  log "== 组13: 容量统计条存储池去重(pool_key) =="
+  login "$WORK/jar-pool.txt" "$WORK/body-ok.json" >/dev/null 2>&1 || true
+  JAR_MAIN="$WORK/jar-pool.txt"
+  local jar="$JAR_MAIN"
+  local line n_unit n_api
+
+  # ---- 13.1 前端汇总纯函数单测(输出契约: 每用例一行 OK/FAIL 前缀) ----
+  local FE_DIR
+  FE_DIR="$(cd "$DEPLOY_DIR/../frontend" && pwd)"
+  local tlog="$WORK/stats-test.log"
+  docker run --rm -v "$FE_DIR:/fe" -w /fe docker.1ms.run/library/node:20-alpine \
+    sh -c '[ -d node_modules ] || npm install --no-audit --no-fund; ./node_modules/.bin/esbuild src/lib/stats.ts --bundle --format=cjs --platform=node --outfile=/tmp/stats.cjs && node tests/stats-test.cjs' \
+    > "$tlog" 2>&1 || log "  13.1 容器命令非零退出(详见 tlog)"
+  n_unit=0
+  while IFS= read -r line; do
+    case "$line" in
+      "OK "*)   ok "组13 单测: ${line#OK }"; n_unit=$((n_unit+1)) ;;
+      "FAIL "*) bad "组13 单测: ${line#FAIL }"; n_unit=$((n_unit+1)) ;;
+    esac
+  done < "$tlog"
+  if [ "$n_unit" -lt 8 ]; then
+    bad "组13: 单测输出数量异常(n=$n_unit 应为8, 检查 $tlog)"
+    tail -5 "$tlog"
+  fi
+
+  # ---- 13.2 pool_key API 契约(只读 GET) ----
+  curl -sk -o "$WORK/pool-shares.json" -b "$jar" -m 15 "$BASE/api/shares"
+  curl -sk -o "$WORK/pool-usage.json" -b "$jar" -m 15 "$BASE/api/shares/usage"
+  local apilog="$WORK/pool-api.log"
+  python3 - "$WORK/pool-shares.json" "$WORK/pool-usage.json" <<'PYEOF' > "$apilog" 2>&1
+import json, sys
+
+def emit(ok, name, detail=''):
+    print(('OK ' if ok else 'FAIL ') + name + ((' :: ' + detail) if detail else ''))
+
+shares_f, usage_f = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(shares_f))
+except Exception as e:
+    emit(False, 'API: /api/shares 可读', str(e)[:120])
+    sys.exit(0)
+arr = d.get('shares')
+if not isinstance(arr, list) or not arr:
+    emit(False, 'API: shares 非空数组', str(d)[:120])
+    sys.exit(0)
+
+# 1. 旧契约回归: 每条目仍有 share_id/online(既有字段语义未变)
+emit(all(isinstance(s, dict) and 'share_id' in s and 'online' in s for s in arr),
+     'API: 旧契约字段齐全(share_id/online)')
+
+# 2. 类型契约: 容量三字段为数值; pool_key(若存在)为字符串
+bad = []
+for s in arr:
+    u = s.get('disk_usage')
+    if u is None:
+        continue
+    for k in ('total_bytes', 'used_bytes', 'free_bytes'):
+        v = u.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            bad.append(str(s.get('share_id')) + '.' + k)
+    pk = u.get('pool_key')
+    if pk is not None and not isinstance(pk, str):
+        bad.append(str(s.get('share_id')) + '.pool_key')
+emit(not bad, 'API: 容量/pool_key 类型契约', ','.join(bad[:5]))
+
+# 3. usage 端点与列表端点 pool_key 逐共享一致(轮询链路同源)
+try:
+    ud = json.load(open(usage_f))
+    us = ud.get('usages')
+    if not isinstance(us, list):
+        emit(False, 'API: usage 端点 usages 数组', str(ud)[:120])
+    else:
+        pk_by_id = {}
+        for s in arr:
+            u = s.get('disk_usage') or {}
+            pk_by_id[s.get('share_id')] = u.get('pool_key')
+        mism = []
+        for x in us:
+            u2 = x.get('disk_usage')
+            pk2 = u2.get('pool_key') if isinstance(u2, dict) else None
+            if pk_by_id.get(x.get('share_id')) != pk2:
+                mism.append(str(x.get('share_id')))
+        emit(not mism, 'API: usage 端点 pool_key 与列表一致', ','.join(mism[:5]))
+except Exception as e:
+    emit(False, 'API: usage 端点可读', str(e)[:120])
+
+def poolkey_of(sid):
+    for s in arr:
+        if s.get('share_id') == sid:
+            u = s.get('disk_usage') or {}
+            return u.get('pool_key') or ''
+    return None
+
+# 4. testpub/testpriv(内置测试床): 分组配置一致性
+#    同键 / 双双未分组(各自导出级键, 独立计入合法) / 缺失 → 通过;
+#    一有一无或两个不同人工键 = 配置矛盾 → FAIL
+k1 = poolkey_of('testpub')
+k2 = poolkey_of('testpriv')
+if k1 is None or k2 is None:
+    emit(True, 'API: testpub/testpriv 分组一致(共享缺失, 跳过)')
+elif k1 == k2:
+    emit(True, 'API: testpub/testpriv 分组一致(同键)')
+elif k1.startswith('fsid:') and k2.startswith('fsid:'):
+    emit(True, 'API: testpub/testpriv 分组一致(未人工分组, 导出级键独立计入)')
+else:
+    emit(False, 'API: testpub/testpriv 分组一致(配置矛盾)', 'k1=' + repr(k1) + ' k2=' + repr(k2))
+
+# 5. NAS 同池三共享(game/local-fnos/monster): 在册者标识必须全同
+trio_vals = []
+for sid in ('game', 'local-fnos', 'monster'):
+    v = poolkey_of(sid)
+    if v is not None:
+        trio_vals.append(v)
+if len(trio_vals) >= 2:
+    emit(len(set(trio_vals)) == 1, 'API: NAS 三共享同池标识一致', str(sorted(set(trio_vals)))[:120])
+else:
+    emit(True, 'API: NAS 三共享同池标识一致(在册不足2个, 跳过)')
+
+# 6. 独立盘守护: 不同底层盘绝不允许共享同一非空标识(防误并池)
+disk_vals = {}
+for sid in ('backup-hdd', 'st-hdd', 'wd-2t', 'old-sx'):
+    v = poolkey_of(sid)
+    if v is not None:
+        disk_vals[sid] = v
+ids = sorted(disk_vals)
+pairs = []
+for i in range(len(ids)):
+    for j in range(i + 1, len(ids)):
+        if disk_vals[ids[i]] and disk_vals[ids[i]] == disk_vals[ids[j]]:
+            pairs.append(ids[i] + '=' + ids[j])
+emit(not pairs, 'API: 独立盘未被误并为同池', ','.join(pairs[:5]))
+PYEOF
+  n_api=0
+  while IFS= read -r line; do
+    case "$line" in
+      "OK "*)   ok "组13 ${line#OK }"; n_api=$((n_api+1)) ;;
+      "FAIL "*) bad "组13 ${line#FAIL }"; n_api=$((n_api+1)) ;;
+    esac
+  done < "$apilog"
+  if [ "$n_api" -lt 6 ]; then
+    bad "组13: API 契约输出数量异常(n=$n_api 应为6, 检查 $apilog)"
+    tail -5 "$apilog"
+  fi
+
+  # 本组只读, 无测试数据残留; 主会话保持可用(不重建)
+  log "组13 完成"
+}
+
 summary() {
   echo
   echo "================= FULL REGRESSION SUMMARY ================="
@@ -2325,6 +2480,7 @@ main() {
   group_changepwd
   group_transfer
   group_playback_progress
+  group_usage_pool
   cleanup
   prod_verify
   rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true
