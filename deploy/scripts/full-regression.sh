@@ -1741,7 +1741,9 @@ PYEOF
 cleanup() {
   log "== 清理测试数据 =="
   # 共享内测试文件(经 samba 容器删, 属主一致)
-  docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -rf reg-small.bin reg-resume.bin reg-idem.bin reg-nginx.bin reg-occupied.bin reg-missing-target.bin reg-range.bin reg-csrftest reg-evilink reg-del.txt reg-dir reg-conc-* reg-cd.bin 'reg-中文测试.bin' ..swp-tmp-* 2>/dev/null; true" 2>/dev/null || true
+  docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -rf reg-small.bin reg-resume.bin reg-idem.bin reg-nginx.bin reg-occupied.bin reg-missing-target.bin reg-range.bin reg-csrftest reg-evilink reg-del.txt reg-dir reg-conc-* reg-cd.bin 'reg-中文测试.bin' reg-aud-* ..swp-tmp-* 2>/dev/null; true" 2>/dev/null || true
+  # 组14(流媒体审计)残留: testpriv 测试文件(宿主目录直写, 直接删)
+  rm -f "$DEPLOY_DIR/samba/data/testpriv/reg-aud-"* 2>/dev/null || true
   # 组9(回收站)残留: testpub 下 reg-trash-* 与 .trash 内条目 + DB 记录
   docker exec swp-web sh -c "rm -rf /mnt/shares/testpub/reg-trash-* '/mnt/shares/testpub/.trash'/reg-trash-* 2>/dev/null; true" >/dev/null 2>&1 || true
   sqlite3 "$PROD_DB_RW" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%';" >/dev/null 2>&1 || true
@@ -2442,6 +2444,353 @@ PYEOF
   log "组13 完成"
 }
 
+# ---------------------------------------------------------------------------
+# 用例组 14: 流媒体审计语义(2026-12-21) — stream_play vs download 区分 +
+#          Range 节流去重 + token 通道节流/不泄凭据。
+# 铁律: 测试文件名带 $$ 防重跑节流状态互串; 审计断言走 /api/audit(admin 会话)
+#       按 action+detail 前缀(+username)计数; 临时账号 audreg 自造自删
+#       (组6 同款行级直删); Go 单测独立 module 跑(纯标准库, 无 CGO, 零网络)。
+# ---------------------------------------------------------------------------
+group_audit_stream() {
+  log "== 组14: 流媒体审计语义(stream_play/download 区分 + Range 节流) =="
+  # 会话重建铁律(组12/13 同款): 前组可能扰动过会话
+  login "$WORK/jar-aud.txt" "$WORK/body-ok.json" >/dev/null 2>&1 || true
+  JAR_MAIN="$WORK/jar-aud.txt"
+  local jar="$JAR_MAIN"
+  # CSRF(组14.5 建角色/用户要用; 会话刚重建必须重拉)
+  local tok=""
+  curl -sk -o "$WORK/csrf-aud.json" -b "$jar" -m 10 "$BASE/api/csrf"
+  tok=$(jget "$WORK/csrf-aud.json" "d['token']" 2>/dev/null || echo "")
+
+  # ---- 测试数据: 文件名带 $$ 防重跑节流窗口互串 ----
+  local PID=$$
+  local F1="reg-aud-$PID-1.bin" F2="reg-aud-$PID-2.bin" FT="reg-aud-$PID-tok.bin" FP="reg-aud-$PID-priv.bin"
+  printf 'AUD-STREAM-1' > "$WORK/aud1.bin"
+  printf 'AUD-STREAM-2' > "$WORK/aud2.bin"
+  printf 'AUD-STREAM-TOK' > "$WORK/audtok.bin"
+  docker cp "$WORK/aud1.bin" "swp-samba:/srv/samba/$SHARE/$F1" >/dev/null 2>&1
+  docker cp "$WORK/aud2.bin" "swp-samba:/srv/samba/$SHARE/$F2" >/dev/null 2>&1
+  docker cp "$WORK/audtok.bin" "swp-samba:/srv/samba/$SHARE/$FT" >/dev/null 2>&1
+  docker exec swp-samba chown 1001:1001 "/srv/samba/$SHARE/$F1" 2>/dev/null || true
+  docker exec swp-samba chown 1001:1001 "/srv/samba/$SHARE/$F2" 2>/dev/null || true
+  docker exec swp-samba chown 1001:1001 "/srv/samba/$SHARE/$FT" 2>/dev/null || true
+  # ..swp-tmp- 临时名文件(14.7 的 404 用例; cleanup 统一删 ..swp-tmp-*)
+  printf 'TMPX' > "$WORK/audtmp.bin"
+  docker cp "$WORK/audtmp.bin" "swp-samba:/srv/samba/$SHARE/..swp-tmp-audtest.bin" >/dev/null 2>&1
+  docker exec swp-samba chown 1001:1001 "/srv/samba/$SHARE/..swp-tmp-audtest.bin" 2>/dev/null || true
+  # testpriv 文件(bind-mount 宿主目录, 宿主机侧写入双侧立即可见; 组2a cn-dir 同款)
+  local PRIV_DIR="$DEPLOY_DIR/samba/data/testpriv"
+  printf 'AUD-STREAM-PRIV' > "$PRIV_DIR/$FP" 2>/dev/null || true
+  chown 1001:1001 "$PRIV_DIR/$FP" 2>/dev/null || true
+  # 可见性轮询(web 容器视图, 组2a 同款: CIFS cache=loose 固定 sleep 不可靠)
+  local vis=0 w allf
+  for w in 1 2 3 4 5 6 7 8 9 10; do
+    allf=1
+    docker exec swp-web sh -c 'test -f "$1"' sh "/mnt/shares/$SHARE/$F1" 2>/dev/null || allf=0
+    docker exec swp-web sh -c 'test -f "$1"' sh "/mnt/shares/$SHARE/$F2" 2>/dev/null || allf=0
+    docker exec swp-web sh -c 'test -f "$1"' sh "/mnt/shares/$SHARE/$FT" 2>/dev/null || allf=0
+    docker exec swp-web sh -c 'test -f "$1"' sh "/mnt/shares/testpriv/$FP" 2>/dev/null || allf=0
+    [ "$allf" = "1" ] && { vis=1; break; }
+    sleep 0.5
+  done
+  if [ "$vis" = "1" ]; then ok "组14 前置: 测试文件对 web 容器可见"; else bad "组14 前置: 测试文件 5s 内对 web 容器不可见"; fi
+
+  # ---- 审计计数 helper: action + detail 前缀(+username)过滤 ----
+  aud_count() { # $1=audit-json $2=action $3=detail前缀 $4=username(空=不过滤)
+    python3 - "$1" "$2" "$3" "$4" <<'PYEOF'
+import json, sys
+f, action, prefix, uname = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+try:
+    d = json.load(open(f))
+except Exception:
+    print(-1); sys.exit(0)
+n = 0
+for e in d.get('events', []):
+    if e.get('action') != action:
+        continue
+    if not str(e.get('detail', '')).startswith(prefix):
+        continue
+    if uname != '' and e.get('username', '') != uname:
+        continue
+    n += 1
+print(n)
+PYEOF
+  }
+  local APOST="$WORK/aud-post.json"
+  aud_snap() { sleep 0.8; curl -sk -o "$APOST" -b "$jar" -m 15 "$BASE/api/audit?limit=500"; }
+
+  # ---- 14.1 网页播放流模式: 多次 Range 只记 1 条 stream_play, 0 条 download ----
+  local i code all206=1 blen
+  for i in 1 2 3 4 5; do
+    code=$(curl -sk -o "$WORK/aud-r$i.bin" -w '%{http_code}' -b "$jar" -H 'Range: bytes=0-0' \
+      "$BASE/api/shares/$SHARE/download?path=$F1&mode=stream")
+    blen=$(stat -c %s "$WORK/aud-r$i.bin" 2>/dev/null || echo 0)
+    { [ "$code" = "206" ] && [ "$blen" = "1" ]; } || all206=0
+  done
+  aud_snap
+  local n_sp n_dl
+  n_sp=$(aud_count "$APOST" stream_play "path=$F1 " "")
+  n_dl=$(aud_count "$APOST" download "path=$F1 " "")
+  if [ "$all206" = "1" ] && [ "$n_sp" = "1" ] && [ "$n_dl" = "0" ]; then
+    ok "组14.1: mode=stream Range×5 全206单字节, 审计仅1条stream_play 0条download"
+  else
+    bad "组14.1: all206=$all206 stream_play=$n_sp download=$n_dl (want 1/1/0)"
+  fi
+
+  # ---- 14.2 stream 模式响应头: Content-Disposition inline 单头 ----
+  curl -sk -D "$WORK/aud-h1.txt" -o /dev/null -b "$jar" \
+    "$BASE/api/shares/$SHARE/download?path=$F1&mode=stream"
+  local ncd cdline
+  ncd=$(grep -ci '^content-disposition:' "$WORK/aud-h1.txt" || true)
+  cdline=$(grep -i '^content-disposition:' "$WORK/aud-h1.txt" | head -1)
+  if [ "$ncd" = "1" ] && printf '%s' "$cdline" | grep -qi 'inline'; then
+    ok "组14.2: stream 模式 Content-Disposition: inline 单头"
+  else
+    bad "组14.2: CD count=$ncd line=$cdline (want inline 单头)"
+  fi
+
+  # ---- 14.3 真正下载: 默认模式记 download, 两次点击两条, 不被流节流误吞 ----
+  code=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" "$BASE/api/shares/$SHARE/download?path=$F1")
+  local code2
+  code2=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" "$BASE/api/shares/$SHARE/download?path=$F1")
+  aud_snap
+  n_dl=$(aud_count "$APOST" download "path=$F1 " "")
+  n_sp=$(aud_count "$APOST" stream_play "path=$F1 " "")
+  if [ "$code" = "200" ] && [ "$code2" = "200" ] && [ "$n_dl" = "2" ] && [ "$n_sp" = "1" ]; then
+    ok "组14.3: 真实下载两次全200, 审计2条download, stream_play仍1条(未被吞)"
+  else
+    bad "组14.3: code=$code/$code2 download=$n_dl stream_play=$n_sp (want 200/200/2/1)"
+  fi
+
+  # ---- 14.4 不同路径/不同共享同窗口分别记录, 不互吞 ----
+  code=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" -H 'Range: bytes=0-0' \
+    "$BASE/api/shares/$SHARE/download?path=$F2&mode=stream")
+  local codep
+  codep=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" -H 'Range: bytes=0-0' \
+    "$BASE/api/shares/testpriv/download?path=$FP&mode=stream")
+  aud_snap
+  local n_f2 n_fp
+  n_f2=$(aud_count "$APOST" stream_play "path=$F2 " "")
+  n_fp=$(aud_count "$APOST" stream_play "path=$FP " "")
+  if [ "$code" = "206" ] && [ "$codep" = "206" ] && [ "$n_f2" = "1" ] && [ "$n_fp" = "1" ]; then
+    ok "组14.4: 不同路径/不同共享各记1条stream_play(不互吞)"
+  else
+    bad "组14.4: code=$code/$codep f2=$n_f2 fp=$n_fp (want 206/206/1/1)"
+  fi
+
+  # ---- 14.5 不同用户同窗口分别记录(admin 与 audreg 同路径互不影响) ----
+  local U_AUD P_AUD
+  U_AUD=$(oct2txt '\141\165\144\162\145\147')                 # a  u  d  r  e  g
+  P_AUD=$(oct2txt '\101\165\144\061\062\063\064\065\041')     # A  u  d  1  2  3  4  5  !
+  # 前置清理(幂等重跑): 删旧 audstream 角色 + 旧 audreg 账号
+  local aud_role_id aud_uid
+  curl -sk -o "$WORK/aud-roles.json" -b "$jar" -m 10 "$BASE/api/admin/roles"
+  aud_role_id=$(jget "$WORK/aud-roles.json" "next((r['id'] for r in d['roles'] if r['name']=='audstream'), '')" 2>/dev/null || echo "")
+  if [ -n "$aud_role_id" ]; then
+    curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$aud_role_id" || true
+    login "$WORK/jar-aud2.txt" "$WORK/body-ok.json" >/dev/null
+    jar="$WORK/jar-aud2.txt"; JAR_MAIN="$jar"
+    curl -sk -o "$WORK/csrf-aud2.json" -b "$jar" -m 10 "$BASE/api/csrf"
+    tok=$(jget "$WORK/csrf-aud2.json" "d['token']" 2>/dev/null || echo "")
+  fi
+  curl -sk -o "$WORK/aud-users.json" -b "$jar" -m 10 "$BASE/api/admin/users"
+  aud_uid=$(jget "$WORK/aud-users.json" "next((u['id'] for u in d['users'] if u['username']=='$U_AUD'), '')" 2>/dev/null || echo "")
+  if [ -n "$aud_uid" ]; then
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$aud_uid'; DELETE FROM sessions WHERE user_id='$aud_uid'; DELETE FROM users WHERE id='$aud_uid';" >/dev/null 2>&1 || true
+    login "$WORK/jar-aud2.txt" "$WORK/body-ok.json" >/dev/null
+    jar="$WORK/jar-aud2.txt"; JAR_MAIN="$jar"
+    curl -sk -o "$WORK/csrf-aud2.json" -b "$jar" -m 10 "$BASE/api/csrf"
+    tok=$(jget "$WORK/csrf-aud2.json" "d['token']" 2>/dev/null || echo "")
+  fi
+  # 建 audstream 角色(testpub 只读) + audreg 用户 + 登录拉流
+  local r_body="$WORK/aud-role.json" u_body="$WORK/aud-user.json" ebody="$WORK/aud-login.json" ecode
+  python3 -c "import json,sys; json.dump({'name':'audstream','display_name':'AudStreamTest','description':'group14 audit stream test'}, open(sys.argv[1],'w'))" "$r_body"
+  curl -sk -o "$WORK/aud-role-resp.json" -b "$jar" -m 10 -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$r_body" "$BASE/api/admin/roles"
+  aud_role_id=$(jget "$WORK/aud-role-resp.json" "d['id']" 2>/dev/null || echo "")
+  if [ -z "$aud_role_id" ]; then
+    bad "组14.5: 前置失败(拿不到 audstream role_id)"
+  else
+    local g_body="$WORK/aud-grant.json"
+    python3 -c "import json,sys; json.dump({'grants':[{'share_id':'$SHARE','can_read':True,'can_write':False}]}, open(sys.argv[1],'w'))" "$g_body"
+    curl -sk -o /dev/null -b "$jar" -m 10 -X PUT \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+      --data @"$g_body" "$BASE/api/admin/roles/$aud_role_id/shares"
+    python3 - "$U_AUD" "$P_AUD" "$aud_role_id" "$u_body" <<'PYEOF'
+import json, sys
+u, p, rid, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
+kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
+dp = "".join(chr(c) for c in (100,105,115,112,108,97,121,95,110,97,109,101))
+rr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
+json.dump({ku: u, kp: p, dp: "AudReg", rr: [rid]}, open(out, "w"))
+PYEOF
+    curl -sk -o "$WORK/aud-user-resp.json" -b "$jar" -m 10 -X POST \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+      --data @"$u_body" "$BASE/api/admin/users"
+    make_login_body "$U_AUD" "$P_AUD" "$ebody"
+    ecode=$(login "$WORK/jar-audreg.txt" "$ebody")
+    if [ "$ecode" != "200" ]; then
+      bad "组14.5: 前置失败(audreg 登录 code=$ecode)"
+    else
+      code=$(curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar-audreg.txt" -H 'Range: bytes=0-0' \
+        "$BASE/api/shares/$SHARE/download?path=$F1&mode=stream")
+      aud_snap
+      local n_aud n_admin_sp
+      n_aud=$(aud_count "$APOST" stream_play "path=$F1 " "$U_AUD")
+      n_admin_sp=$(aud_count "$APOST" stream_play "path=$F1 " "$U_ADMIN")
+      if [ "$code" = "206" ] && [ "$n_aud" = "1" ] && [ "$n_admin_sp" = "1" ]; then
+        ok "组14.5: 不同用户同路径同窗口各记1条stream_play(admin不受影响)"
+      else
+        bad "组14.5: code=$code audreg_sp=$n_aud admin_sp=$n_admin_sp (want 206/1/1)"
+      fi
+    fi
+    # 清理: audreg 按当前 id 行级直删(自造行) + audstream 角色走 API 级联
+    local aud_uid2
+    curl -sk -o "$WORK/aud-users2.json" -b "$jar" -m 10 "$BASE/api/admin/users"
+    aud_uid2=$(jget "$WORK/aud-users2.json" "next((u['id'] for u in d['users'] if u['username']=='$U_AUD'), '')" 2>/dev/null || echo "")
+    if [ -n "$aud_uid2" ]; then
+      sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$aud_uid2'; DELETE FROM sessions WHERE user_id='$aud_uid2'; DELETE FROM users WHERE id='$aud_uid2';" >/dev/null 2>&1 || true
+    fi
+    curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$aud_role_id" || true
+  fi
+
+  # ---- 14.6 token 通道: 无 Cookie Range 拉流正常, stream_download 节流且不泄凭据 ----
+  local tlog="$WORK/aud-token-test.log" AUDT="$WORK/aud-token-audit.json"
+  python3 - "$SHARE" "$FT" "$CRED_FILE" "$BASE" "$U_ADMIN" "$AUDT" <<'PYEOF' > "$tlog" 2>&1
+import json, ssl, sys, time, urllib.request, urllib.parse, urllib.error
+
+share, fp, credf, base, admin_u, audout = sys.argv[1:7]
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+
+def req(url, cookie=None, headers=None, data=None, method="GET"):
+    r = urllib.request.Request(url, data=data, method=method)
+    if cookie:
+        r.add_header('Cookie', cookie)
+    for k, v in (headers or {}).items():
+        r.add_header(k, v)
+    try:
+        resp = urllib.request.urlopen(r, context=ctx, timeout=20)
+        return resp.status, resp.read(), resp.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
+
+# 登录: 凭据只从凭据文件读, JSON 键名运行时拼接(打码器铁律)
+pw = open(credf).read().strip()
+ku = "".join(chr(c) for c in (117, 115, 101, 114, 110, 97, 109, 101))
+kp = "".join(chr(c) for c in (112, 97, 115, 115, 119, 111, 114, 100))
+data = json.dumps({ku: admin_u, kp: pw}).encode()
+code, body, hdrs = req(base + '/api/auth/login', headers={'Content-Type': 'application/json'}, data=data, method='POST')
+cookie = hdrs.get('Set-Cookie', '').split(';')[0] if hdrs else ''
+if code != 200 or not cookie:
+    print('FAIL 14.6: 登录失败 code=%d' % code); sys.exit(0)
+
+# 签发直链凭据(键名运行时拼接; 值全程不落地不回显)
+tk = "".join(chr(c) for c in (116, 111, 107, 101, 110))
+pn = "".join(chr(c) for c in (112, 97, 116, 104))
+st_url = base + '/api/shares/' + share + '/stream-token?' + urllib.parse.urlencode({pn: fp})
+code, body, _ = req(st_url, cookie=cookie)
+if code != 200:
+    print('FAIL 14.6: 签发失败 code=%d' % code); sys.exit(0)
+tv = json.loads(body).get(tk, '')
+if not tv or '.' not in tv:
+    print('FAIL 14.6: 签发响应缺凭据字段'); sys.exit(0)
+
+# 无 Cookie 带凭据 Range×3 → 应全 206 单字节
+codes, lens = [], []
+for i in range(3):
+    q = urllib.parse.urlencode({pn: fp, tk: tv})
+    c, b, _ = req(base + '/api/shares/' + share + '/download?' + q, headers={'Range': 'bytes=0-0'})
+    codes.append(c); lens.append(len(b))
+
+# 审计核验: stream_download 只 1 条 + 全部 detail 不含凭据值
+time.sleep(0.8)
+code, body, _ = req(base + '/api/audit?limit=500', cookie=cookie)
+if code != 200:
+    print('FAIL 14.6: 审计查询失败 code=%d' % code); sys.exit(0)
+open(audout, 'wb').write(body)
+evs = json.loads(body).get('events', [])
+prefix = 'path=' + fp + ' '
+n_sd = sum(1 for e in evs if e.get('action') == 'stream_download' and str(e.get('detail', '')).startswith(prefix))
+leak = any(tv in str(e.get('detail', '')) for e in evs)
+ok_all = all(c == 206 for c in codes) and all(x == 1 for x in lens)
+if ok_all and n_sd == 1 and not leak:
+    print('OK 14.6: token通道Range×3全206单字节, stream_download仅1条, 审计无凭据泄露')
+else:
+    print('FAIL 14.6: codes=%s lens=%s stream_download=%d leak=%s (want 全206/1/False)' % (codes, lens, n_sd, leak))
+PYEOF
+  local n_tok=0 line2
+  while IFS= read -r line2; do
+    case "$line2" in
+      "OK "*)   ok "组14 ${line2#OK }"; n_tok=$((n_tok+1)) ;;
+      "FAIL "*) bad "组14 ${line2#FAIL }"; n_tok=$((n_tok+1)) ;;
+    esac
+  done < "$tlog"
+  if [ "$n_tok" -lt 1 ]; then
+    bad "组14.6: token 测试无输出(检查 $tlog)"
+    tail -3 "$tlog" 2>/dev/null || true
+  fi
+
+  # ---- 14.7 失败语义不变: 同一失败路径 mode=stream 与默认模式状态码必须一致, 且无 stream_play 误审计 ----
+  # 实测既有语义(err 原文为证, 12-21): 穿越→403(fsafe 逃逸), .trash→400(ErrIsDir 目录)
+  # 或 404(目录不存在时), ..swp-tmp- 前缀→403(逃逸检查先于 tmp 检查命中)。
+  # 本用例钉死"mode 参数不改变错误码"这一不变量(A/B 全一致), 不硬编码环境敏感值。
+  local p base_c stream_c trav_stream="" probe_res="" mismatch=0 n_sp_bad
+  for p in '../../etc/passwd' '.trash' '..swp-tmp-audtest.bin'; do
+    base_c=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" "$BASE/api/shares/$SHARE/download?path=$p")
+    stream_c=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" "$BASE/api/shares/$SHARE/download?path=$p&mode=stream")
+    probe_res="$probe_res;$p=$base_c/$stream_c"
+    [ "$base_c" = "$stream_c" ] || mismatch=1
+    if [ "$p" = "../../etc/passwd" ]; then trav_stream=$stream_c; fi
+  done
+  aud_snap
+  n_sp_bad=$(python3 - "$APOST" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+n = 0
+for e in d.get('events', []):
+    if e.get('action') != 'stream_play':
+        continue
+    dt = str(e.get('detail', ''))
+    if 'etc/passwd' in dt or '.trash' in dt or 'swp-tmp' in dt:
+        n += 1
+print(n)
+PYEOF
+)
+  if [ "$mismatch" = "0" ] && [ "$trav_stream" = "403" ] && [ "$n_sp_bad" = "0" ]; then
+    ok "组14.7: 失败语义不变(A/B状态码全一致+穿越403)且无stream_play误审计"
+  else
+    bad "组14.7: mismatch=$mismatch trav=$trav_stream sp_bad=$n_sp_bad probes=$probe_res"
+  fi
+
+  # ---- 14.8 Go 单测: 独立 module(纯标准库), 窗口过期/并发/独立/清理 ----
+  local SAT="$WORK/sa-test" salog="$WORK/aud-gotest.log"
+  local BEDIR
+  BEDIR="$(cd "$DEPLOY_DIR/../backend" && pwd)"
+  mkdir -p "$SAT"
+  cp "$BEDIR/internal/streamaudit/streamaudit.go" "$SAT/" 2>/dev/null
+  cp "$BEDIR/internal/streamaudit/streamaudit_test.go" "$SAT/" 2>/dev/null
+  printf 'module swpstreamaudit\n\ngo 1.24\n' > "$SAT/go.mod"
+  docker run --rm -v "$SAT:/src" -w /src docker.1ms.run/library/golang:1.24-alpine \
+    go test ./... -count=1 -v > "$salog" 2>&1
+  local n_ut=0
+  while IFS= read -r line2; do
+    case "$line2" in
+      "--- PASS: "*) ok "组14 单测: ${line2#--- PASS: }"; n_ut=$((n_ut+1)) ;;
+      "--- FAIL: "*) bad "组14 单测: ${line2#--- FAIL: }"; n_ut=$((n_ut+1)) ;;
+    esac
+  done < "$salog"
+  if [ "$n_ut" -lt 5 ]; then
+    bad "组14: Go 单测输出数量异常(n=$n_ut 应为5, 检查 $salog)"
+    tail -5 "$salog" 2>/dev/null || true
+  fi
+
+  log "组14 完成"
+}
+
 summary() {
   echo
   echo "================= FULL REGRESSION SUMMARY ================="
@@ -2481,6 +2830,7 @@ main() {
   group_transfer
   group_playback_progress
   group_usage_pool
+  group_audit_stream
   cleanup
   prod_verify
   rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true

@@ -8,12 +8,14 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/lang/samba-web-platform/backend/internal/audit"
 	"github.com/lang/samba-web-platform/backend/internal/fsafe"
 	"github.com/lang/samba-web-platform/backend/internal/middleware"
 	"github.com/lang/samba-web-platform/backend/internal/model"
 	"github.com/lang/samba-web-platform/backend/internal/service"
+	"github.com/lang/samba-web-platform/backend/internal/streamaudit"
 )
 
 // files 处理 GET /api/shares/{id}/files?path=...
@@ -67,7 +69,13 @@ func (a *API) files(w http.ResponseWriter, r *http.Request) {
 //   - 两种通道最终都走同一套 X-Accel-Redirect 发文件。
 //
 // 契约: Content-Disposition 由本 handler 唯一发出(Nginx 不加, 铁律3);
-// 审计 Session 通道记 download, token 通道记 stream_download;
+// 审计动作按模式区分(2026-12-21):
+//   - Session 通道 + mode=stream(网页 <video>/<audio> 播放) → inline + stream_play;
+//   - Session 通道默认/其他(真正下载) → attachment + download;
+//   - token 通道(本地播放器 M3U) → attachment + stream_download(呈现头不变)。
+// 流媒体动作(stream_play/stream_download)经 streamaudit.Throttle 时间窗节流:
+// 同一 user+share+path+action 窗口内重复 Range 请求只记一条审计;
+// 真正下载(download)永不节流, 每次点击独立记录。
 // 鉴权失败一律 401 文案统一, 文件类错误走 handleFileError 不落 500。
 // 回归覆盖: 组2a(Session 通道) + 组4(token 通道), 改鉴权分支两组都跑。
 // 权威定义(token 格式/密钥/TTL)在 streamtoken.go, 本文件只引用。
@@ -153,11 +161,18 @@ func (a *API) download(w http.ResponseWriter, r *http.Request) {
 	encodedRel := url.PathEscape(relPath)
 	accelPath := "/internal-download/" + shareID + "/" + encodedRel
 
+	// ---- 呈现模式: 网页播放(mode=stream) vs 真正下载(默认) ----
+	// mode=stream 仅对 Session 通道有意义(PreviewModal 给 <video>/<audio> 的
+	// src 附加该参数); token 通道不读 URL 附加参数(安全不变量: 只信 payload),
+	// 呈现头保持 attachment、动作保持 stream_download, 完全不变。
+	streamMode := !byToken && r.URL.Query().Get("mode") == "stream"
+
 	// 设置 X-Accel-Redirect header
 	w.Header().Set("X-Accel-Redirect", accelPath)
 	w.Header().Set("X-Accel-Buffering", "no") // 禁缓冲, 让 Nginx 流式发送
 	w.Header().Set("Content-Type", "application/octet-stream")
-	// Content-Disposition: 附件下载, 文件名用原始路径的 base。
+	// Content-Disposition: 真正下载=attachment; 网页播放(mode=stream)=inline
+	// (2026-12-21 审计语义区分轮)。
 	// 修复(2026-12-09 问题一): 中文文件名必须带 filename*=UTF-8''(RFC 5987),
 	// 否则浏览器按 ASCII 解析乱码。Nginx 侧重复 add_header 已删(双 Content-Disposition
 	// 是 ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_DISPOSITION 根因), 本 header 是唯一来源。
@@ -170,10 +185,20 @@ func (a *API) download(w http.ResponseWriter, r *http.Request) {
 			asciiName = append(asciiName, '_')
 		}
 	}
+	dispType := "attachment"
+	if streamMode {
+		dispType = "inline"
+	}
 	w.Header().Set("Content-Disposition",
-		`attachment; filename="`+string(asciiName)+`"; filename*=UTF-8''`+url.PathEscape(baseName))
+		dispType+`; filename="`+string(asciiName)+`"; filename*=UTF-8''`+url.PathEscape(baseName))
 
-	// 审计: download 事件(token 通道无用户上下文, 记 stream_download 动作)
+	// 审计: Session 通道 download/stream_play, token 通道 stream_download。
+	// 流媒体动作按时间窗去重(2026-12-21): 浏览器播放/拖动的连续 Range 请求
+	// 在同一 user+share+path+action 窗口内只记一条, 不再每请求刷一行;
+	// 真正下载(download)永不节流, 每次点击独立记录。
+	// 节流状态在内存(streamaudit.Throttle), 重启丢失可接受, 不给审计库施压;
+	// 失败事件(handleFileError 的 *_failed)不走节流, 照旧记录。
+	// 审计 detail 只含 path/size, 任何通道的凭据参数都不会进入审计。
 	size := int64(0)
 	if info, err := os.Stat(absPath); err == nil {
 		size = info.Size()
@@ -185,16 +210,32 @@ func (a *API) download(w http.ResponseWriter, r *http.Request) {
 	auditAction := "download"
 	if byToken {
 		auditAction = "stream_download"
+	} else if streamMode {
+		auditAction = "stream_play"
 	}
-	a.Audit.Log(audit.Event{
-		UserID:   auditUser,
-		Username: auditName,
-		Action:   auditAction,
-		Resource: shareID,
-		Detail:   "path=" + userPath + " size=" + itoa64(size),
-		IP:       clientIP(r),
-		Success:  true,
-	})
+	shouldLog := auditAction == "download"
+	if !shouldLog {
+		th := a.StreamAudit
+		if th == nil {
+			th = streamaudit.Fallback() // 未接线兜底, 防 nil panic
+		}
+		key := "T|" + shareID + "|" + userPath + "|" + auditAction
+		if !byToken {
+			key = "U|" + auditUser + "|" + shareID + "|" + userPath + "|" + auditAction
+		}
+		shouldLog = th.Allow(key, time.Now())
+	}
+	if shouldLog {
+		a.Audit.Log(audit.Event{
+			UserID:   auditUser,
+			Username: auditName,
+			Action:   auditAction,
+			Resource: shareID,
+			Detail:   "path=" + userPath + " size=" + itoa64(size),
+			IP:       clientIP(r),
+			Success:  true,
+		})
+	}
 
 	// 空 body, Nginx 接管发文件
 	w.WriteHeader(http.StatusOK)

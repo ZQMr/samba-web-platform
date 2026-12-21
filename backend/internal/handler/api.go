@@ -21,6 +21,7 @@ import (
 	"github.com/lang/samba-web-platform/backend/internal/model"
 	"github.com/lang/samba-web-platform/backend/internal/repository"
 	"github.com/lang/samba-web-platform/backend/internal/service"
+	"github.com/lang/samba-web-platform/backend/internal/streamaudit"
 )
 
 // API 聚合所有依赖。
@@ -46,6 +47,10 @@ type API struct {
 	Transfers  *service.TransferService
 	// Progress 网页播放进度记忆/断点续播(2026-12-16): 按用户隔离的播放位置。
 	Progress   *service.ProgressService
+	// StreamAudit 流媒体审计节流器(2026-12-21): 网页在线播放(mode=stream)与
+	// 直链拉流的 Range 重复请求按 user+share+path+action 时间窗去重,
+	// 窗口内只记一条审计; 真正下载动作永不经过节流器。
+	StreamAudit *streamaudit.Throttle
 	Roles      *repository.RoleRepo
 	RoleAccess *repository.RoleAccessRepo
 	UserRoles  *repository.UserRoleRepo

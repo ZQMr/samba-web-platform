@@ -21,6 +21,7 @@ import (
 	"github.com/lang/samba-web-platform/backend/internal/operator"
 	"github.com/lang/samba-web-platform/backend/internal/repository"
 	"github.com/lang/samba-web-platform/backend/internal/service"
+	"github.com/lang/samba-web-platform/backend/internal/streamaudit"
 )
 
 func main() {
@@ -140,6 +141,7 @@ func main() {
 		Audit:    auditLogger,
 		CSRFSec:  csrfSec,
 		StreamSec: streamSec,
+		StreamAudit: streamaudit.New(streamaudit.DefaultWindow),
 		RBAC:     rbacSvc,
 		Roles:    roleRepo,
 		RoleAccess: roleAccessRepo,

@@ -2,8 +2,9 @@
 // 2026-12-16 新增网页播放进度记忆/断点续播)。
 //
 // 支持: 图片(<img>)、文本/代码(<pre> 严格 XSS 转义)、视频(<video controls>)、
-// 音频(<audio controls>)。src 一律指向带 Cookie 的正常下载接口
-// (同源 fetch 自动带 cookie, 无需 token)。
+// 音频(<audio controls>)。src 一律走带 Cookie 的下载接口(同源自动带 cookie,
+// 无需凭据参数); 视频/音频 src 另附 mode=stream(2026-12-21: 在线播放语义,
+// 后端记 stream_play 审计并 inline 呈现, 与真正下载区分, 见 downloadUrl 处注释)。
 //
 // 安全:
 //   - 文本预览用 React 文本节点渲染(<pre>{content}</pre>), 绝不
@@ -70,6 +71,11 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
   const progressRef = useRef({ position: 0, duration: 0, csrf: '', savedAt: 0, resumed: false, done: false })
 
   const downloadUrl = `/api/shares/${encodeURIComponent(target.shareId)}/download?path=${encodeURIComponent(target.path)}`
+  // 网页播放流地址(2026-12-21): <video>/<audio> 专用, 附 mode=stream 让后端
+  // 按"在线播放"记审计(stream_play)并 inline 呈现, 与真正下载(下载按钮/
+  // 图片/文本预览仍走 downloadUrl, 后端默认 attachment+download)语义分离。
+  // 权限/路径/错误/进度记忆逻辑零改动。
+  const streamUrl = `${downloadUrl}&mode=stream`
 
   // 文本预览: fetch 正文(带 cookie); 图片/音视频直接给 src, 不用 fetch
   useEffect(() => {
@@ -238,7 +244,7 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
         return (
           <video
             ref={(el: HTMLVideoElement | null) => { mediaElRef.current = el }}
-            src={downloadUrl}
+            src={streamUrl}
             controls
             autoPlay
             className="mx-auto max-h-[70vh] w-full rounded bg-black"
@@ -252,7 +258,7 @@ export default function PreviewModal({ target, onClose }: { target: PreviewTarge
           <div className="py-8">
             <audio
               ref={(el: HTMLAudioElement | null) => { mediaElRef.current = el }}
-              src={downloadUrl}
+              src={streamUrl}
               controls
               autoPlay
               className="w-full"
