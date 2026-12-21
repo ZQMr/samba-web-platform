@@ -91,6 +91,28 @@ export interface DirListing {
   disk_usage?: DiskUsage
 }
 
+// ---- 文件/目录名搜索(2026-12-21, feat/file-search) ----
+// 命中项: path 是共享内相对路径(不带前导斜杠), 后端绝不返回绝对挂载路径。
+export interface SearchHit {
+  share_id: string
+  share_name: string
+  path: string
+  name: string
+  size: number
+  mod_time: string
+  is_dir: boolean
+  can_write: boolean
+}
+
+export interface SearchResponse {
+  query: string
+  share_id: string
+  results: SearchHit[]
+  // truncated=true 表示触达扫描上限(超时/条目/深度/结果数), 结果不完整。
+  truncated: boolean
+  scanned: number
+}
+
 // 回收站条目(Soft Delete, 2026-12-12)
 export interface TrashItem {
   id: string
@@ -178,6 +200,17 @@ export const api = {
 
   files: (shareId: string, path: string) =>
     request<DirListing>(`/api/shares/${shareId}/files?path=${encodeURIComponent(path)}`),
+
+  // ---- 文件/目录名搜索(2026-12-21, feat/file-search) ----
+  // q: 去空格后 1~100 字符; shareId 缺省 = 全局搜索(只扫用户可读共享);
+  // limit 不传(后端默认 50, 上限 200)。signal 用于重新提交时取消上一次
+  // 在途请求(防旧结果覆盖新结果/请求堆积)。
+  search: (q: string, shareId?: string, signal?: AbortSignal) => {
+    const p = new URLSearchParams()
+    p.set('q', q)
+    if (shareId) p.set('share_id', shareId)
+    return request<SearchResponse>(`/api/search?${p.toString()}`, signal ? { signal } : undefined)
+  },
 
   // ---- 写操作(阶段 2b): 都带 CSRF token ----
   mkdir: (shareId: string, path: string, csrfToken: string) =>

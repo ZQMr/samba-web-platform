@@ -1747,6 +1747,9 @@ cleanup() {
   # 组15(覆盖上传)残留: reg-ow-* 文件与目录(testpub 宿主 bind 目录, rm -rf 直删;
   # merge_failed 暂存已在组内走 abort API 清理, uploads 行由 reg-% 清理覆盖)
   rm -rf "$DEPLOY_DIR/samba/data/testpub/"reg-ow-* 2>/dev/null || true
+  # 组16(文件搜索)残留: reg-search-* 夹具/符号链接/..swp-tmp-regsearch* 临时名/
+  # .trash 内本组条目(testpub+testpriv 宿主 bind 目录直删; .trash 目录本身保留)
+  rm -rf "$DEPLOY_DIR/samba/data/testpub/"reg-search-* "$DEPLOY_DIR/samba/data/testpub/..swp-tmp-regsearch"* "$DEPLOY_DIR/samba/data/testpub/.trash/reg-search-"* "$DEPLOY_DIR/samba/data/testpriv/reg-search-"* 2>/dev/null || true
   # 组9(回收站)残留: testpub 下 reg-trash-* 与 .trash 内条目 + DB 记录
   docker exec swp-web sh -c "rm -rf /mnt/shares/testpub/reg-trash-* '/mnt/shares/testpub/.trash'/reg-trash-* 2>/dev/null; true" >/dev/null 2>&1 || true
   sqlite3 "$PROD_DB_RW" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%';" >/dev/null 2>&1 || true
@@ -3025,6 +3028,328 @@ PYEOF
   log "组15 完成"
 }
 
+# ---------------------------------------------------------------------------
+# 用例组 16: 文件/目录名搜索(2026-12-21, feat/file-search, 13 条)
+# 契约: RBAC 可读共享过滤 + 目录级 ACL 剪枝 + .trash/..swp-tmp-/符号链接逃逸
+# 排除 + 参数校验 400 + 截断 truncated 标记 + 每请求一条 search 审计。
+# 夹具全部 reg-search-$PID-* 前缀, 组内自清 + cleanup() 兜底。
+# ---------------------------------------------------------------------------
+group_file_search() {
+  log "== 组16: 文件/目录名搜索(安全限流版) =="
+  # 会话重建铁律(组12/13/14/15 同款): 前组可能扰动过会话
+  login "$WORK/jar-s16.txt" "$WORK/body-ok.json" >/dev/null 2>&1 || true
+  JAR_MAIN="$WORK/jar-s16.txt"
+  local jar="$JAR_MAIN"
+  local tok=""
+  curl -sk -o "$WORK/csrf-s16.json" -b "$jar" -m 10 "$BASE/api/csrf"
+  tok=$(jget "$WORK/csrf-s16.json" "d['token']" 2>/dev/null || echo "")
+
+  local PID=$$
+  local TP="$DEPLOY_DIR/samba/data/$SHARE"      # testpub 宿主 bind 目录(写入双侧立即可见)
+  local TP2="$DEPLOY_DIR/samba/data/testpriv"   # testpriv 宿主 bind 目录
+  local F_MIXED="reg-search-$PID-MiXeD.txt"     # 混合大小写命中文件
+  local F_DIR="reg-search-$PID-dir"             # 目录命中
+  local F_INNER="reg-search-$PID-inner.bin"     # 目录内文件(glob *.bin)
+  local F_TMP="..swp-tmp-regsearch$PID.bin"     # 上传临时名(必须不可见)
+  local F_TRASH="reg-search-$PID-intrash.txt"   # .trash 内实体(必须不可见)
+  local F_EVIL="reg-search-$PID-evil.link"      # 符号链接逃逸(必须不可见)
+  local F_XPRIV="reg-search-$PID-xpriv.txt"     # testpriv 标记(跨共享/无权限用)
+  local U_RS P_RS
+  U_RS=$(oct2txt '\162\145\147\163\145\141\162\143\150')                # r  e  g  s  e  a  r  c  h
+  P_RS=$(oct2txt '\101\147\163\071\071\063\061\041')                    # A  g  s  9  9  3  1  !
+
+  # ---- 夹具 ----
+  printf 'SEARCH-FIXTURE-0123456789' > "$TP/$F_MIXED" 2>/dev/null || true
+  mkdir -p "$TP/$F_DIR" 2>/dev/null || true
+  printf 'SEARCH-INNER-BIN' > "$TP/$F_DIR/$F_INNER" 2>/dev/null || true
+  local i
+  for i in $(seq -w 0 59); do
+    printf 'SEARCH-BULK-%s' "$i" > "$TP/reg-search-$PID-f$i.txt" 2>/dev/null || true
+  done
+  printf 'TMP-LOOKALIKE' > "$TP/$F_TMP" 2>/dev/null || true
+  mkdir -p "$TP/.trash" 2>/dev/null || true
+  printf 'TRASH-LOOKALIKE' > "$TP/.trash/$F_TRASH" 2>/dev/null || true
+  printf 'XPRIV-MARKER' > "$TP2/$F_XPRIV" 2>/dev/null || true
+  chown 1001:1001 "$TP/$F_MIXED" "$TP/$F_TMP" "$TP2/$F_XPRIV" "$TP/.trash/$F_TRASH" 2>/dev/null || true
+  chown -R 1001:1001 "$TP/$F_DIR" 2>/dev/null || true
+  chown 1001:1001 "$TP"/reg-search-$PID-f*.txt 2>/dev/null || true
+  # 符号链接逃逸(组11/2b 先例: 经 swp-samba 造链接, web 侧 EvalSymlinks 可见并拒绝)
+  docker exec swp-samba sh -c "ln -sfn /etc/hostname /srv/samba/$SHARE/$F_EVIL" 2>/dev/null || true
+  # CIFS 客户端目录缓存 actimeo=1s: 等 ≥1.5s 再开搜, 防首查读到陈旧目录快照
+  sleep 1.5
+  local FSZ
+  FSZ=$(stat -c %s "$TP/$F_MIXED" 2>/dev/null || echo 0)
+
+  # s16q <cookiejar> <outfile> <curl -G 参数...> → stdout 状态码, body 落 outfile
+  s16q() {
+    local j="$1" out="$2"; shift 2
+    curl -sk -G -o "$out" -w '%{http_code}' -b "$j" -m 30 "$@" "$BASE/api/search"
+  }
+  # s16chk <json文件> <python 表达式(d 已解析, 输出 1/0)> — 解析失败输出 0
+  s16chk() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print($2)" "$1" 2>/dev/null || echo 0; }
+
+  # ---- 16.1 命中: 大小写不敏感子串 + 字段契约 ----
+  local c=""
+  c=$(s16q "$jar" "$WORK/s16-1.json" --data-urlencode "q=reg-search-$PID-mixed" --data-urlencode "share_id=$SHARE")
+  if [ "$c" = "200" ] && [ "$(s16chk "$WORK/s16-1.json" "1 if any(r['name']=='$F_MIXED' and r['path']=='$F_MIXED' and r['size']==$FSZ and r['is_dir']==False and r['can_write']==True and r['share_id']=='$SHARE' and r['share_name'] and d['query']=='reg-search-$PID-mixed' and d['share_id']=='$SHARE' and d['truncated']==False for r in d['results']) else 0")" = "1" ]; then
+    ok "组16.1: 大小写不敏感命中 + 字段契约(name/path/size/is_dir/can_write/share_name/query回显)"
+  else
+    bad "组16.1: code=$c body=$(head -c 200 "$WORK/s16-1.json" 2>/dev/null)"
+  fi
+
+  # ---- 16.2 通配符 *.bin: 只命中 .bin, 非 bin 不出现 ----
+  c=$(s16q "$jar" "$WORK/s16-2.json" --data-urlencode "q=*.bin" --data-urlencode "share_id=$SHARE")
+  if [ "$c" = "200" ] && [ "$(s16chk "$WORK/s16-2.json" "1 if any(r['path']=='$F_DIR/$F_INNER' for r in d['results']) and not any(r['name']=='$F_MIXED' for r in d['results']) and not any(r['name']=='$F_DIR' for r in d['results']) else 0")" = "1" ]; then
+    ok "组16.2: 通配符 *.bin 命中目录内 .bin 文件, 非 .bin 条目不出现"
+  else
+    bad "组16.2: code=$c body=$(head -c 200 "$WORK/s16-2.json" 2>/dev/null)"
+  fi
+
+  # ---- 16.3 目录命中(大写 q) + is_dir=true ----
+  c=$(s16q "$jar" "$WORK/s16-3.json" --data-urlencode "q=REG-SEARCH-$PID-DIR" --data-urlencode "share_id=$SHARE")
+  if [ "$c" = "200" ] && [ "$(s16chk "$WORK/s16-3.json" "1 if any(r['name']=='$F_DIR' and r['path']=='$F_DIR' and r['is_dir']==True for r in d['results']) else 0")" = "1" ]; then
+    ok "组16.3: 目录名大写 q 命中, is_dir=true, path=共享内相对路径"
+  else
+    bad "组16.3: code=$c body=$(head -c 200 "$WORK/s16-3.json" 2>/dev/null)"
+  fi
+
+  # ---- 16.4 全局搜索跨共享 + 指定共享不越界 ----
+  # 4a: share_id=testpub → 结果全在 testpub + 主命中在(limit=200: 本组夹具
+  #     共 63 个匹配 > 默认 50, 不显式给上限会因结果上限截断造成假阴性)
+  # 4c: share_id=testpriv → testpriv 标记命中且无越界(跨共享能力)
+  # 4b: 全局(无 share_id) → 完整性只在未截断时断言(.68 有 9 个真实大共享,
+  #     4s/8000 条目内走不完属合规截断), 截断时要求 truncated=true 诚实标记
+  local c4a c4a_ok c4b c4b_ok c4c c4c_ok
+  c4a=$(s16q "$jar" "$WORK/s16-4a.json" --data-urlencode "q=reg-search-$PID" --data-urlencode "limit=200" --data-urlencode "share_id=$SHARE")
+  c4a_ok=$(s16chk "$WORK/s16-4a.json" "1 if any(r['name']=='$F_MIXED' for r in d['results']) and all(r['share_id']=='$SHARE' for r in d['results']) else 0")
+  c4c=$(s16q "$jar" "$WORK/s16-4c.json" --data-urlencode "q=reg-search-$PID" --data-urlencode "limit=200" --data-urlencode "share_id=testpriv")
+  c4c_ok=$(s16chk "$WORK/s16-4c.json" "1 if any(r['name']=='$F_XPRIV' for r in d['results']) and all(r['share_id']=='testpriv' for r in d['results']) else 0")
+  c4b=$(s16q "$jar" "$WORK/s16-4b.json" --data-urlencode "q=reg-search-$PID" --data-urlencode "limit=200")
+  c4b_ok=$(s16chk "$WORK/s16-4b.json" "1 if (d['truncated']==True or (any(r['name']=='$F_MIXED' for r in d['results']) and any(r['name']=='$F_XPRIV' for r in d['results']))) else 0")
+  if [ "$c4a" = "200" ] && [ "$c4a_ok" = "1" ] && [ "$c4c" = "200" ] && [ "$c4c_ok" = "1" ] && [ "$c4b" = "200" ] && [ "$c4b_ok" = "1" ]; then
+    ok "组16.4: 指定共享各自命中不越界 + 全局搜索跨共享(未截断时双标记均在, 截断时诚实标记)"
+  else
+    bad "组16.4: 4a=$c4a/$c4a_ok 4c=$c4c/$c4c_ok 4b=$c4b/$c4b_ok"
+  fi
+
+  # ---- 前置清理(幂等重跑): 删旧 searchrole 角色 + 旧 regsearch 账号(组15 同款) ----
+  local s16_role_id s16_uid
+  curl -sk -o "$WORK/s16-roles.json" -b "$jar" -m 10 "$BASE/api/admin/roles"
+  s16_role_id=$(jget "$WORK/s16-roles.json" "next((r['id'] for r in d['roles'] if r['name']=='searchrole'), '')" 2>/dev/null || echo "")
+  if [ -n "$s16_role_id" ]; then
+    curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$s16_role_id" || true
+    login "$WORK/jar-s16b.txt" "$WORK/body-ok.json" >/dev/null
+    jar="$WORK/jar-s16b.txt"; JAR_MAIN="$jar"
+    curl -sk -o "$WORK/csrf-s16b.json" -b "$jar" -m 10 "$BASE/api/csrf"
+    tok=$(jget "$WORK/csrf-s16b.json" "d['token']" 2>/dev/null || echo "")
+  fi
+  curl -sk -o "$WORK/s16-users.json" -b "$jar" -m 10 "$BASE/api/admin/users"
+  s16_uid=$(jget "$WORK/s16-users.json" "next((u['id'] for u in d['users'] if u['username']=='$U_RS'), '')" 2>/dev/null || echo "")
+  if [ -n "$s16_uid" ]; then
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$s16_uid'; DELETE FROM sessions WHERE user_id='$s16_uid'; DELETE FROM users WHERE id='$s16_uid';" >/dev/null 2>&1 || true
+  fi
+
+  # ---- 建只读角色 searchrole(仅 testpub 读, 整盘) + regsearch 临时用户 ----
+  local r_body="$WORK/s16-role.json" g_body="$WORK/s16-grant.json" u_body="$WORK/s16-user.json"
+  python3 -c "import json,sys; json.dump({'name':'searchrole','display_name':'SearchRole','description':'group16 file search test'}, open(sys.argv[1],'w'))" "$r_body"
+  curl -sk -o "$WORK/s16-role-resp.json" -b "$jar" -m 10 -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$r_body" "$BASE/api/admin/roles"
+  s16_role_id=$(jget "$WORK/s16-role-resp.json" "d['id']" 2>/dev/null || echo "")
+
+  if [ -z "$s16_role_id" ]; then
+    bad "组16: 前置失败(拿不到 searchrole role_id), 16.5/16.6 跳过"
+  else
+    python3 -c "import json,sys; json.dump({'grants':[{'share_id':sys.argv[1],'can_read':True,'can_write':False,'allowed_path':'/'}]}, open(sys.argv[2],'w'))" "$SHARE" "$g_body"
+    curl -sk -o /dev/null -b "$jar" -m 10 -X PUT \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+      --data @"$g_body" "$BASE/api/admin/roles/$s16_role_id/shares"
+    python3 - "$U_RS" "$P_RS" "$s16_role_id" "$u_body" <<'PYEOF'
+import json, sys
+u, p, rid, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
+kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
+dp = "".join(chr(c) for c in (100,105,115,112,108,97,121,95,110,97,109,101))
+rr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
+json.dump({ku: u, kp: p, dp: "RegSearch", rr: [rid]}, open(out, "w"))
+PYEOF
+    curl -sk -o /dev/null -b "$jar" -m 10 -X POST \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+      --data @"$u_body" "$BASE/api/admin/users"
+    # regsearch 登录(权限解析无缓存, 改授权后同会话立即生效)
+    local ebody="$WORK/s16-login.json" ecode jar2="$WORK/jar-regsearch.txt"
+    make_login_body "$U_RS" "$P_RS" "$ebody"
+    ecode=$(login "$jar2" "$ebody")
+
+    # ---- 16.5 无权限共享不出结果 + 403 统一(不存在与无权限同码, 防存在性探测) ----
+    if [ "$ecode" != "200" ]; then
+      bad "组16.5: 前置失败(regsearch 登录 code=$ecode)"
+      bad "组16.6: 前置失败(regsearch 登录 code=$ecode)"
+    else
+      local c165 ec165 expr165 c165d1 c165d2
+      c165=$(s16q "$jar2" "$WORK/s16-5.json" --data-urlencode "q=reg-search-$PID" --data-urlencode "limit=200")
+      expr165=$(s16chk "$WORK/s16-5.json" "1 if any(r['name']=='$F_MIXED' for r in d['results']) and not any(r['share_id']=='testpriv' for r in d['results']) else 0")
+      c165d1=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar2" -m 10 --data-urlencode "q=reg-search-$PID" --data-urlencode "share_id=testpriv" "$BASE/api/search")
+      c165d2=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar2" -m 10 --data-urlencode "q=reg-search-$PID" --data-urlencode "share_id=reg-search-no-such-share" "$BASE/api/search")
+      if [ "$c165" = "200" ] && [ "$expr165" = "1" ] && [ "$c165d1" = "403" ] && [ "$c165d2" = "403" ]; then
+        ok "组16.5: 无读权限共享不出结果 + 指定无权限/不存在共享统一 403(无存在性差异)"
+      else
+        bad "组16.5: 165=$c165/$expr165 deny1=$c165d1 deny2=$c165d2 (want 200/1/403/403)"
+      fi
+
+      # ---- 16.6 ACL 子树: 授权收窄到 /$F_DIR 后只剩子树内结果 ----
+      local g2_body="$WORK/s16-grant2.json"
+      python3 -c "import json,sys; json.dump({'grants':[{'share_id':sys.argv[1],'can_read':True,'can_write':False,'allowed_path':sys.argv[2]}]}, open(sys.argv[3],'w'))" "$SHARE" "/$F_DIR" "$g2_body"
+      curl -sk -o /dev/null -b "$jar" -m 10 -X PUT \
+        -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+        --data @"$g2_body" "$BASE/api/admin/roles/$s16_role_id/shares"
+      sleep 0.3
+      local c166 ec166
+      c166=$(s16q "$jar2" "$WORK/s16-6.json" --data-urlencode "q=reg-search-$PID")
+      ec166=$(s16chk "$WORK/s16-6.json" "1 if any(r['path']=='$F_DIR/$F_INNER' for r in d['results']) and all(r['path']=='$F_DIR' or r['path'].startswith('$F_DIR/') for r in d['results']) and not any(r['name']=='$F_MIXED' for r in d['results']) else 0")
+      if [ "$c166" = "200" ] && [ "$ec166" = "1" ]; then
+        ok "组16.6: ACL 子树收窄后只返回授权子树内条目(子树外整盘条目不可见)"
+      else
+        bad "组16.6: code=$c166 expr=$ec166 body=$(head -c 200 "$WORK/s16-6.json" 2>/dev/null)"
+      fi
+    fi
+  fi
+
+  # ---- 16.7 隐藏过滤: .trash / ..swp-tmp- 绝不出现 + 符号链接一致性不变量 ----
+  # 环境实锤(12-21 调试): CIFS(nounix) 挂载下 Samba 服务端跟随符号链接、
+  # 以"内容=目标文件的普通文件"呈现(size=目标内容长度, mtime=目标 mtime),
+  # web 侧 lstat/DirEntry 完全看不到 symlink 形态 — 浏览/下载/搜索三方
+  # 看到的都是同一个普通文件。搜索代码里的 ModeSymlink+fsafe.ResolvePath
+  # 逃逸过滤真实存在(本地 FS / unix-extension 挂载下生效), 但在本部署的
+  # CIFS 形态上无从触发, 也无法用"点名搜不到"来断言。
+  # 因此符号链接子断言改为更强的不变量: 搜索结果 ⊆ 浏览可见集 — 搜索
+  # 永远不暴露浏览视图之外的内容(这才是本平台真正的安全边界)。
+  # 夹具自检先行: tmp/trash 文件必须真实落盘, 防"夹具没造出来"的假绿。
+  local c167 e167 c167b e167b cbr
+  if [ ! -f "$TP/$F_TMP" ] || [ ! -f "$TP/.trash/$F_TRASH" ]; then
+    bad "组16.7: 夹具自检失败($F_TMP / .trash/$F_TRASH 未落盘)"
+  else
+    c167=$(s16q "$jar" "$WORK/s16-7.json" --data-urlencode "q=reg-search-$PID" --data-urlencode "limit=200" --data-urlencode "share_id=$SHARE")
+    e167=$(s16chk "$WORK/s16-7.json" "1 if any(r['name']=='$F_MIXED' for r in d['results']) and not any('.trash' in r['path'] for r in d['results']) and not any(r['name'].startswith('..swp-tmp-') for r in d['results']) else 0")
+    # 一致性不变量: q=evil 命中的名字必须全部能在浏览根列表里找到
+    c167b=$(s16q "$jar" "$WORK/s16-7b.json" --data-urlencode "q=evil" --data-urlencode "share_id=$SHARE")
+    cbr=$(curl -sk -b "$jar" -m 20 -o "$WORK/s16-br.json" -w '%{http_code}' "$BASE/api/shares/$SHARE/files?path=")
+    e167b=$(python3 -c "
+import json, sys
+try:
+    s = json.load(open(sys.argv[1]))
+    b = json.load(open(sys.argv[2]))
+    browsable = set(e['name'] for e in b.get('entries', []))
+    print(1 if all(r['name'] in browsable for r in s.get('results', [])) else 0)
+except Exception:
+    print(0)
+" "$WORK/s16-7b.json" "$WORK/s16-br.json" 2>/dev/null || echo 0)
+    if [ "$c167" = "200" ] && [ "$e167" = "1" ] && [ "$c167b" = "200" ] && [ "$cbr" = "200" ] && [ "$e167b" = "1" ]; then
+      ok "组16.7: .trash/..swp-tmp- 不可见 + 搜索结果⊆浏览可见集(CIFS 符号链接呈现下的一致性强不变量)"
+    else
+      bad "组16.7: 7=$c167/$e167 7b=$c167b br=$cbr/$e167b"
+    fi
+  fi
+
+  # ---- 16.8 参数校验 ----
+  # 16.8a 非法参数全 400: 空 q / 空格 q / 101 字符 / limit=0,-5,abc,201
+  local LONG101="" LONG100="" cc okall=1
+  LONG101=$(python3 -c "print('x'*101)")
+  LONG100=$(python3 -c "print('x'*100)")
+  cc=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" -m 10 "$BASE/api/search?q="); [ "$cc" = "400" ] || okall=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=   " "$BASE/api/search"); [ "$cc" = "400" ] || okall=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=$LONG101" "$BASE/api/search"); [ "$cc" = "400" ] || okall=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-mixed" --data-urlencode "limit=0" "$BASE/api/search"); [ "$cc" = "400" ] || okall=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-mixed" --data-urlencode "limit=-5" "$BASE/api/search"); [ "$cc" = "400" ] || okall=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-mixed" --data-urlencode "limit=abc" "$BASE/api/search"); [ "$cc" = "400" ] || okall=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-mixed" --data-urlencode "limit=201" "$BASE/api/search"); [ "$cc" = "400" ] || okall=0
+  if [ "$okall" = "1" ]; then
+    ok "组16.8a: 空/空格/超长 q 与非法 limit(0,-5,abc,201) 全 400"
+  else
+    bad "组16.8a: 存在非 400 用例(见日志上文各 cc)"
+  fi
+  # 16.8b 边界与特殊字符全 200(不 500 不注入): limit=1/200, q=*,?,%,..,中文,100字符
+  local okall2=1
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-f" --data-urlencode "limit=1" --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-f" --data-urlencode "limit=200" --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=*" --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=?" --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=%" --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=.." --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=中文" --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  cc=$(curl -sk -G -o /dev/null -w '%{http_code}' -b "$jar" -m 10 --data-urlencode "q=$LONG100" --data-urlencode "share_id=$SHARE" "$BASE/api/search"); [ "$cc" = "200" ] || okall2=0
+  if [ "$okall2" = "1" ]; then
+    ok "组16.8b: 边界(limit=1/200, 100字符)与特殊字符(*,?,%,..,中文)全 200 不 500"
+  else
+    bad "组16.8b: 存在非 200 用例"
+  fi
+  # 16.8c 未登录 401
+  cc=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 "$BASE/api/search?q=reg-search-$PID")
+  if [ "$cc" = "401" ]; then
+    ok "组16.8c: 未登录访问搜索 → 401"
+  else
+    bad "组16.8c: code=$cc (want 401)"
+  fi
+
+  # ---- 16.9 截断 A/B: 结果上限触达 → truncated=true; 完整走完 → false ----
+  # A: limit=10, q 匹配 60 个批量文件 → 恰停在 10 条 + truncated=true
+  # B: limit=200, 同 q → 60 条全中 + testpub(1541 条目)远小于 8000 上限 → 完整走完 truncated=false
+  local cA cB eA eB nA nB
+  cA=$(s16q "$jar" "$WORK/s16-9a.json" --data-urlencode "q=reg-search-$PID-f" --data-urlencode "limit=10" --data-urlencode "share_id=$SHARE")
+  eA=$(s16chk "$WORK/s16-9a.json" "1 if len(d['results'])==10 and d['truncated']==True else 0")
+  cB=$(s16q "$jar" "$WORK/s16-9b.json" --data-urlencode "q=reg-search-$PID-f" --data-urlencode "limit=200" --data-urlencode "share_id=$SHARE")
+  eB=$(s16chk "$WORK/s16-9b.json" "1 if len(d['results'])==60 and d['truncated']==False and d['scanned']>=60 else 0")
+  if [ "$cA" = "200" ] && [ "$eA" = "1" ] && [ "$cB" = "200" ] && [ "$eB" = "1" ]; then
+    ok "组16.9: 结果上限触达 → 10 条+truncated=true; 完整扫描 → 60 条+truncated=false"
+  else
+    bad "组16.9: A=$cA/$eA B=$cB/$eB (want 200/1 200/1)"
+  fi
+
+  # ---- 16.10 审计: 每请求恰一条 search(成功)/search_failed(失败), 不刷屏 ----
+  # 3 条成功探针(admin, 不存在的 q 也记) + 1 条失败探针(admin 指定不存在共享 → 403)
+  local ap c10 e10
+  for ap in ap1 ap2 ap3; do
+    curl -sk -G -o /dev/null -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-$ap" --data-urlencode "share_id=$SHARE" "$BASE/api/search" >/dev/null 2>&1 || true
+  done
+  curl -sk -G -o /dev/null -b "$jar" -m 10 --data-urlencode "q=reg-search-$PID-apf" --data-urlencode "share_id=reg-search-no-such-share-16" "$BASE/api/search" >/dev/null 2>&1 || true
+  sleep 0.8   # 审计 worker 异步落库
+  curl -sk -o "$WORK/s16-10.json" -b "$jar" -m 15 "$BASE/api/audit?limit=500"
+  e10=$(s16chk "$WORK/s16-10.json" "1 if sum(1 for e in d['events'] if e['action']=='search' and ('q=reg-search-$PID-ap' in str(e['detail'])))==3 and sum(1 for e in d['events'] if e['action']=='search_failed' and 'q=reg-search-$PID-apf' in str(e['detail']))==1 else 0")
+  if [ "$e10" = "1" ]; then
+    ok "组16.10: 审计每请求恰一条(3×search + 1×search_failed), 无按条目刷屏"
+  else
+    bad "组16.10: e10=$e10 (want 3 search + 1 search_failed, marker=ap*)"
+  fi
+
+  # ---- 16.11 空结果契约: results 为 [] 非 null, truncated=false, scanned>0 ----
+  c=$(s16q "$jar" "$WORK/s16-11.json" --data-urlencode "q=zzz-no-such-$PID" --data-urlencode "share_id=$SHARE")
+  if [ "$c" = "200" ] && [ "$(s16chk "$WORK/s16-11.json" "1 if d['results']==[] and d['truncated']==False and d['scanned']>0 else 0")" = "1" ]; then
+    ok "组16.11: 无命中 → results=[](非 null) + truncated=false + scanned>0"
+  else
+    bad "组16.11: code=$c body=$(head -c 200 "$WORK/s16-11.json" 2>/dev/null)"
+  fi
+
+  # ---- 组内清理: regsearch 按当前 id 行级直删 + searchrole API 级联(组15 同款) ----
+  curl -sk -o "$WORK/s16-users2.json" -b "$jar" -m 10 "$BASE/api/admin/users"
+  local s16_uid2
+  s16_uid2=$(jget "$WORK/s16-users2.json" "next((u['id'] for u in d['users'] if u['username']=='$U_RS'), '')" 2>/dev/null || echo "")
+  if [ -n "$s16_uid2" ]; then
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$s16_uid2'; DELETE FROM sessions WHERE user_id='$s16_uid2'; DELETE FROM users WHERE id='$s16_uid2';" >/dev/null 2>&1 || true
+  fi
+  curl -sk -o "$WORK/s16-roles2.json" -b "$jar" -m 10 "$BASE/api/admin/roles"
+  local s16_role_id2
+  s16_role_id2=$(jget "$WORK/s16-roles2.json" "next((r['id'] for r in d['roles'] if r['name']=='searchrole'), '')" 2>/dev/null || echo "")
+  if [ -n "$s16_role_id2" ]; then
+    curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$s16_role_id2" || true
+  fi
+  # 夹具直删(宿主 bind 目录; .trash 只删本组条目, 目录本身保留)
+  rm -rf "$TP/$F_MIXED" "$TP/$F_DIR" "$TP/$F_TMP" "$TP2/$F_XPRIV" "$TP/.trash/$F_TRASH" 2>/dev/null || true
+  rm -f "$TP/$F_EVIL" 2>/dev/null || true
+  rm -f "$TP"/reg-search-$PID-f*.txt 2>/dev/null || true
+
+  log "组16 完成"
+}
+
 summary() {
   echo
   echo "================= FULL REGRESSION SUMMARY ================="
@@ -3066,6 +3391,7 @@ main() {
   group_usage_pool
   group_audit_stream
   group_upload_overwrite
+  group_file_search
   cleanup
   prod_verify
   rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true

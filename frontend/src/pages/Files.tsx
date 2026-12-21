@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { api, FileEntry, DiskUsage } from '../lib/api'
 import AppHeader from '../components/AppHeader'
 import { ChunkUploader } from '../lib/upload'
@@ -17,7 +17,9 @@ type SortDir = 'asc' | 'desc'
 
 // 文件类型图标(2026-12-16 换肤): 目录/视频/音频/图片/文本/其他。
 // 复用 media.ts 的后缀分类, 文本/图片/音视频各自图标, 其余归"其他"。
-function fileIcon(entry: FileEntry): IconName {
+// 2026-12-21 起导出: 搜索页结果列表共用同一套图标映射(单一来源防漂移;
+// 参数是结构兼容的 FileEntry 形状, SearchHit 含同名字段可直接传入)。
+export function fileIcon(entry: FileEntry): IconName {
   if (entry.is_dir) return 'folder'
   const kind = mediaKind(entry.name)
   switch (kind) {
@@ -30,7 +32,8 @@ function fileIcon(entry: FileEntry): IconName {
 }
 
 // 图标着色(与操作语义一致): 目录主色, 视频紫, 音频青, 图片绿, 文本灰。
-function fileIconCls(entry: FileEntry): string {
+// 2026-12-21 起导出: 搜索页共用(见 fileIcon 注释)。
+export function fileIconCls(entry: FileEntry): string {
   if (entry.is_dir) return 'text-primary'
   const kind = mediaKind(entry.name)
   switch (kind) {
@@ -46,7 +49,8 @@ function fileIconCls(entry: FileEntry): string {
 // 修复(2026-12-09 问题二): 403/500 不再吞掉后端真实文本 — 真实共享
 // can_write=0 时后端返回 "access denied to this share", 之前被替换成
 // 笼统文案, 用户看不到"为什么不能写"。现在保留服务端原文并前置状态码。
-function errorText(status: number | null, msg: string): string {
+// 2026-12-21 起导出: 搜索页错误展示共用同一映射(400/403/404/500 原文)。
+export function errorText(status: number | null, msg: string): string {
   if (status === 403) {
     if (msg.includes('traversal')) return '路径不合法(疑似路径穿越, 已拦截)'
     // 目录级 ACL(2026-12-11): 目标路径不在角色授权子树内。
@@ -73,8 +77,25 @@ interface ConfirmState {
 export default function FilesPage() {
   const { shareId } = useParams<{ shareId: string }>()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
 
-  const [path, setPath] = useState('')
+  // 搜索跳转落地(2026-12-21 文件名搜索): 支持 ?path=<共享内相对路径> 指定
+  // 初始目录(搜索页点目录命中项跳这里)。只接受干净相对路径 — 前导斜杠或
+  // ".." 组件一律回落根目录(与 files API 的 path 契约同款, 后端本会 403,
+  // 前端先滤一层体验更好)。站内目录点击不回写 URL, 刷新后回落到 URL 里
+  // 最近一次的 path 参数(已知限制, 见交付说明)。
+  const qpSafe = (raw: string | null): string => {
+    const p = raw ?? ''
+    return p.startsWith('/') || p.split('/').includes('..') ? '' : p
+  }
+  const [path, setPath] = useState(() => qpSafe(searchParams.get('path')))
+  // 从搜索页跳到同一共享但不同 path 时(组件不重挂载), URL 参数变化同步进
+  // 目录状态; 站内导航不改 URL, 此 effect 不会被触发。
+  useEffect(() => {
+    setPath(qpSafe(searchParams.get('path')))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams])
+
   const [entries, setEntries] = useState<FileEntry[]>([])
   const [diskUsage, setDiskUsage] = useState<DiskUsage | undefined>(undefined)
   const [loading, setLoading] = useState(true)
@@ -375,6 +396,7 @@ export default function FilesPage() {
     <div className="min-h-screen bg-base-100">
       <AppHeader
         title="文件浏览"
+        searchShareId={shareId}
         back={
           <button onClick={() => navigate('/shares')} className="btn btn-ghost btn-sm shrink-0 whitespace-nowrap text-primary hover:underline">
             ← 共享列表
