@@ -2,10 +2,12 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,6 +227,115 @@ func TestFileService_ResolveDownload(t *testing.T) {
 			t.Errorf("normal file should download fine: %v", err)
 		}
 	})
+}
+
+// TestFileService_ListDirModTime 验证目录/符号链接 ModTime 缺失语义(2026-12-22 修复):
+//   - 目录/符号链接: ListDir 跳过 e.Info()(省 CIFS N+1) → ModTime=nil → JSON null
+//   - 普通文件: 填真实 mtime + Size(不回归)
+//   - 序列化结果绝不出现零时间 0001-01-01T00:00:00Z(前端会格式化成 1/01/01 08:05)
+// JSON 断言用 *string 解析(null→nil), 与后端/容器时区无关; 零时间用原文 Contains 兜底。
+func TestFileService_ListDirModTime(t *testing.T) {
+	root := t.TempDir()
+	// 普通文件: 设成已知固定 mtime
+	filePath := filepath.Join(root, "real.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	fixed := time.Date(2026, 12, 22, 10, 30, 0, 0, time.UTC)
+	if err := os.Chtimes(filePath, fixed, fixed); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	// 目录 + 符号链接(两者 ModTime 都应为 nil)
+	if err := os.MkdirAll(filepath.Join(root, "adir"), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(filePath, filepath.Join(root, "alink")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	shareRepo := &mockShareRepo{shares: map[string]*model.Share{
+		"testshare": {ShareID: "testshare", Name: "T", MountPoint: root, Status: "active"},
+	}}
+	accessRepo := &mockAccessRepo{access: map[string][]model.ShareAccess{
+		"user1": {{UserID: "user1", ShareID: "testshare", CanRead: true, CanWrite: false}},
+	}}
+	svc := NewFileService(&ShareRepoAdapter{Repo: shareRepo}, &AccessRepoAdapter{Resolver: accessRepo}, nil)
+
+	listing, err := svc.ListDir("user1", "testshare", "")
+	if err != nil {
+		t.Fatalf("ListDir failed: %v", err)
+	}
+
+	var dirE, fileE, linkE *FileEntry
+	for i := range listing.Entries {
+		e := &listing.Entries[i]
+		switch e.Name {
+		case "adir":
+			dirE = e
+		case "real.txt":
+			fileE = e
+		case "alink":
+			linkE = e
+		}
+	}
+	if dirE == nil || fileE == nil || linkE == nil {
+		t.Fatalf("fixtures missing: dir=%v file=%v link=%v", dirE != nil, fileE != nil, linkE != nil)
+	}
+
+	// 目录 ModTime 必须 nil(序列化为 null, 非零时间)
+	if dirE.ModTime != nil {
+		t.Errorf("dir ModTime = %v, want nil (→ JSON null)", dirE.ModTime)
+	}
+	// 符号链接 ModTime 必须 nil(同样跳过 Info)
+	if linkE.ModTime != nil {
+		t.Errorf("symlink ModTime = %v, want nil (→ JSON null)", linkE.ModTime)
+	}
+	// 普通文件 ModTime 必须是真实固定时间(Equal 比较时刻, 与时区无关)
+	if fileE.ModTime == nil {
+		t.Errorf("file ModTime = nil, want real mtime %v", fixed)
+	} else if !fileE.ModTime.Equal(fixed) {
+		t.Errorf("file ModTime = %v, want %v", fileE.ModTime, fixed)
+	}
+	// 普通文件 Size 不回归(=5)
+	if fileE.Size != 5 {
+		t.Errorf("file Size = %d, want 5", fileE.Size)
+	}
+
+	// JSON 序列化验证
+	b, err := json.Marshal(listing)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+	// 零时间绝不允许出现
+	if strings.Contains(s, "0001-01-01") {
+		t.Errorf("JSON contains zero time 0001-01-01: %s", s)
+	}
+	// 解析回结构(*string: JSON null→nil, 字符串→非 nil), 逐条目验证
+	var parsed struct {
+		Entries []struct {
+			Name    string  `json:"name"`
+			ModTime *string `json:"mod_time"`
+			IsDir   bool    `json:"is_dir"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(b, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, e := range parsed.Entries {
+		switch e.Name {
+		case "adir", "alink":
+			if e.ModTime != nil {
+				t.Errorf("%s mod_time = %q, want null", e.Name, *e.ModTime)
+			}
+		case "real.txt":
+			if e.ModTime == nil {
+				t.Errorf("real.txt mod_time = null, want real time")
+			} else if strings.HasPrefix(*e.ModTime, "0001") || strings.HasPrefix(*e.ModTime, "1970") {
+				t.Errorf("real.txt mod_time = %q, looks like zero/epoch date", *e.ModTime)
+			}
+		}
+	}
 }
 
 // Ensure time import used

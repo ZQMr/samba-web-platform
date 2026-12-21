@@ -75,7 +75,9 @@ export interface AuditEvent {
 export interface FileEntry {
   name: string
   size: number
-  mod_time: string
+  // mod_time: 目录/符号链接为 null(后端 ListDir 跳过 e.Info, 省 CIFS N+1);
+  // 普通文件为真实 ISO 时间。formatDate 对 null/非法/年份<=1970 显示 "—"。
+  mod_time: string | null
   is_dir: boolean
 }
 
