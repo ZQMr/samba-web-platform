@@ -73,6 +73,9 @@ type UploadInfo struct {
 	Received    []int  `json:"received"` // 已收片 index
 	Missing     []int  `json:"missing"`  // 缺失片 index
 	State       string `json:"state"`
+	// Overwrite 显式覆盖上传(2026-12-21 老大拍板): 1 且目标已存在时合并阶段
+	// 以 rename 原子替换旧文件(审计标注); 0(默认)行为不变(目标存在→拒绝)。
+	Overwrite   bool   `json:"overwrite"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
 	CompletedAt string `json:"completed_at,omitempty"`
@@ -137,9 +140,11 @@ func NewUploadService(db *sql.DB, shareRepo ShareGetter, accessRepo AccessChecke
 
 // Init 创建上传会话(幂等)。
 // 同 (share, user, target) 已有活跃上传:
-//   - 参数完全一致(totalSize/chunkCount 相同) → 返回已有 uploadId(resumed=true);
+//   - 参数完全一致(totalSize/chunkCount/overwrite 相同) → 返回已有 uploadId(resumed=true);
 //   - 参数不同 → ErrUploadConflict(必须显式 abort)。
-func (s *UploadService) Init(userID, shareID, targetPath string, totalSize int64, chunkCount int) (*UploadInfo, bool, error) {
+// overwrite(2026-12-21 显式覆盖, 老大拍板): 1 时合并阶段允许替换同名已存在文件;
+// 权限检查与普通上传完全一致(checkWriteAccess 先行, fail-closed), 覆盖不绕过任何校验。
+func (s *UploadService) Init(userID, shareID, targetPath string, totalSize int64, chunkCount int, overwrite bool) (*UploadInfo, bool, error) {
 	if totalSize <= 0 {
 		return nil, false, fmt.Errorf("%w: total_size must be positive", ErrUploadTooLarge)
 	}
@@ -178,7 +183,7 @@ func (s *UploadService) Init(userID, shareID, targetPath string, totalSize int64
 		return nil, false, err
 	}
 	if existing != nil {
-		if existing.TotalSize == totalSize && existing.ChunkCount == chunkCount {
+		if existing.TotalSize == totalSize && existing.ChunkCount == chunkCount && existing.Overwrite == overwrite {
 			return existing, true, nil // 幂等: 同参数重复 init → 同一 uploadId
 		}
 		return nil, false, fmt.Errorf("%w: active upload %s exists with different params (abort it first)", ErrUploadConflict, existing.UploadID)
@@ -195,15 +200,19 @@ func (s *UploadService) Init(userID, shareID, targetPath string, totalSize int64
 		return nil, false, fmt.Errorf("create upload dir: %w", err)
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.Exec(`INSERT INTO uploads(id,share_id,user_id,target_path,total_size,chunk_size,chunk_count,state,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,'uploading',?,?)`,
-		id, shareID, userID, targetPath, totalSize, ChunkSize, chunkCount, nowStr, nowStr)
+	ow := 0
+	if overwrite {
+		ow = 1
+	}
+	_, err = s.db.Exec(`INSERT INTO uploads(id,share_id,user_id,target_path,total_size,chunk_size,chunk_count,state,overwrite,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,'uploading',?,?,?)`,
+		id, shareID, userID, targetPath, totalSize, ChunkSize, chunkCount, ow, nowStr, nowStr)
 	if err != nil {
 		// 部分唯一索引兜底: 并发 init 同参数 → 回查返回已有的
 		if strings.Contains(err.Error(), "UNIQUE") {
 			_ = os.RemoveAll(dir)
 			existing, err2 := s.getActiveUpload(shareID, userID, targetPath)
-			if err2 == nil && existing != nil && existing.TotalSize == totalSize && existing.ChunkCount == chunkCount {
+			if err2 == nil && existing != nil && existing.TotalSize == totalSize && existing.ChunkCount == chunkCount && existing.Overwrite == overwrite {
 				return existing, true, nil
 			}
 			return nil, false, fmt.Errorf("%w: concurrent init", ErrUploadConflict)
@@ -381,7 +390,8 @@ func (s *UploadService) Complete(userID, uploadID string) (*UploadInfo, error) {
 // doMerge 后台合并执行体(Complete 占坑成功后调用)。
 // 流程: CIFS 目标同目录建 ..swp-tmp-<uid8> → 顺序拼片 → 同 fs rename 到最终名
 // → 删分片目录 → 状态 completed; 任一步失败 → 状态 merge_failed(分片保留,
-// 用户可 abort 或重试)。
+// 用户可 abort 或重试)。目标已存在: 无标志拒绝; overwrite=1 且为普通文件时
+// rename 原子替换旧文件(审计标注 overwrite=1+old_size, 2026-12-21)。
 // 2026-12-11 review P0: 进入实际 IO 前最后一道写权限复查(纵深防御 —
 // Complete 入口已查过一次, 此处防"占坑后、合并前"窗口内权限被撤)。
 func (s *UploadService) doMerge(uploadID string) {
@@ -428,10 +438,19 @@ func (s *UploadService) doMerge(uploadID string) {
 	}
 	finalPath := filepath.Join(parent, name)
 
-	// 目标已存在 → 失败(不静默覆盖, 与 2b rename 语义一致)
-	if _, err := os.Lstat(finalPath); err == nil {
-		fail(fmt.Errorf("target already exists"))
-		return
+	// 目标已存在 → 无覆盖标志拒绝(不静默覆盖, 与 2b rename 语义一致);
+	// 显式覆盖(2026-12-21 老大拍板): overwrite=1 且目标是普通文件 → 记下旧
+	// 文件尺寸供审计取证, 最终由同 fs rename 原子替换; 目录目标永不覆盖
+	// (与无标志同样拒绝, 既有语义一字不变)。
+	targetExisted := false
+	oldSize := int64(0)
+	if fi, lerr := os.Lstat(finalPath); lerr == nil {
+		if fi.IsDir() || !u.Overwrite {
+			fail(fmt.Errorf("target already exists"))
+			return
+		}
+		targetExisted = true
+		oldSize = fi.Size()
 	}
 
 	// CIFS 同目录隐藏临时文件
@@ -492,10 +511,18 @@ func (s *UploadService) doMerge(uploadID string) {
 	}
 	// 整文件 hash 存 detail 列复用? 不 — 存 upload_chunks 之外单独字段会破坏 schema,
 	// MVP 记审计日志即可(DESISIONS H/Q4: 完整性审计用, 不用于秒传)。
-	slog.Info("upload merged", "upload", uploadID, "path", u.TargetPath, "sha256", wholeSum, "size", u.TotalSize)
+	if targetExisted {
+		slog.Info("upload overwrite merged", "upload", uploadID, "path", u.TargetPath, "sha256", wholeSum, "size", u.TotalSize, "old_size", oldSize)
+	} else {
+		slog.Info("upload merged", "upload", uploadID, "path", u.TargetPath, "sha256", wholeSum, "size", u.TotalSize)
+	}
 	// 2026-12-13: 成功终态进 audit(老大要求 — size+sha256 全量留痕可考古对账)。
-	s.mergeAudit(u.UserID, "upload_merge_success", u.TargetPath,
-		fmt.Sprintf("size=%d, sha256=%s", u.TotalSize, wholeSum), true)
+	// 2026-12-21: 显式覆盖时追加 overwrite=1 与 old_size(旧文件取证线索)。
+	detail := fmt.Sprintf("size=%d, sha256=%s", u.TotalSize, wholeSum)
+	if targetExisted {
+		detail += fmt.Sprintf(", overwrite=1, old_size=%d", oldSize)
+	}
+	s.mergeAudit(u.UserID, "upload_merge_success", u.TargetPath, detail, true)
 }
 
 // WaitMerge 等待所有后台合并 goroutine 收尾(测试/优雅退出用)。
@@ -610,9 +637,10 @@ func (s *UploadService) anyActiveUploadOnPath(shareID, targetPath string) *Uploa
 func (s *UploadService) loadUpload(id string) (*UploadInfo, error) {
 	var u UploadInfo
 	var totalSize, chunkSize int64
-	err := s.db.QueryRow(`SELECT id,share_id,user_id,target_path,total_size,chunk_size,chunk_count,state,created_at,updated_at
+	var ow int
+	err := s.db.QueryRow(`SELECT id,share_id,user_id,target_path,total_size,chunk_size,chunk_count,state,overwrite,created_at,updated_at
 		FROM uploads WHERE id=?`, id).Scan(&u.UploadID, &u.ShareID, &u.UserID, &u.TargetPath, &totalSize, &chunkSize,
-		&u.ChunkCount, &u.State, &u.CreatedAt, &u.UpdatedAt)
+		&u.ChunkCount, &u.State, &ow, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUploadNotFound
 	}
@@ -621,6 +649,7 @@ func (s *UploadService) loadUpload(id string) (*UploadInfo, error) {
 	}
 	u.TotalSize = totalSize
 	u.ChunkSize = chunkSize
+	u.Overwrite = ow != 0
 
 	rows, err := s.db.Query(`SELECT chunk_index FROM upload_chunks WHERE upload_id=? ORDER BY chunk_index`, id)
 	if err != nil {

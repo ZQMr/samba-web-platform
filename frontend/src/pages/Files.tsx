@@ -122,8 +122,11 @@ export default function FilesPage() {
   } | null>(null)
   const uploaderRef = useRef<ChunkUploader | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  // 覆盖确认(2026-12-21 显式覆盖): 当前目录选中与已有文件同名的待传文件;
+  // 弹窗确认后 startUpload(file, true); null 时不显示弹窗。
+  const [overwritePending, setOverwritePending] = useState<File | null>(null)
 
-  const handleUploadFile = (file: File) => {
+  const startUpload = (file: File, overwrite: boolean) => {
     if (!csrfToken) return
     // 上传前空间校验: 剩余空间不足直接拦截, 不发请求
     if (diskUsage && file.size > diskUsage.free_bytes) {
@@ -171,9 +174,23 @@ export default function FilesPage() {
         }
         setTimeout(probe, 30000)
       }
-    })
+    }, overwrite)
     uploaderRef.current = up
     up.start()
+  }
+
+  const handleUploadFile = (file: File) => {
+    if (!csrfToken) return
+    // 覆盖预检(2026-12-21 显式覆盖, 老大拍板): 当前目录列表存在同名文件 →
+    // 弹确认框不发起上传, 确认后才带 overwrite=1 走 startUpload。列表滞后
+    // 窗口(列目录后他人新建同名)由合并守卫兜底 — 无标志同名拒绝照旧,
+    // 绝不意外覆盖。
+    const existing = entries.find((e) => e.name === file.name && !e.is_dir)
+    if (existing) {
+      setOverwritePending(file)
+      return
+    }
+    startUpload(file, false)
   }
 
   const pauseUpload = () => uploaderRef.current?.pause()
@@ -730,6 +747,43 @@ export default function FilesPage() {
           onDone={() => refresh()}
         />
       )}
+
+      {/* 覆盖上传确认弹窗(2026-12-21 显式覆盖): 同名已存在→确认才覆盖;
+          三退路(✕/遮罩/ESC)+取消按钮, 与删除确认弹窗同款 */}
+      {overwritePending && (() => {
+        const ex = entries.find((e) => e.name === overwritePending.name && !e.is_dir)
+        return (
+          <Modal title="确认覆盖上传" onClose={() => setOverwritePending(null)} size="sm">
+            <p className="mb-4 text-sm opacity-70">
+              当前目录已存在同名文件：<span className="break-all font-mono font-medium">{overwritePending.name}</span>
+              {ex && (
+                <span className="mt-1 block text-xs opacity-60">
+                  现有文件 {formatBytes(ex.size)}，新文件 {formatBytes(overwritePending.size)}。
+                </span>
+              )}
+              <span className="mt-1 block text-xs text-warning">⚠️ 覆盖上传将替换旧文件，旧版本不保留（操作会记入审计日志）。</span>
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setOverwritePending(null)}
+                className="btn btn-sm whitespace-nowrap"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  const f = overwritePending
+                  setOverwritePending(null)
+                  startUpload(f, true)
+                }}
+                className="btn btn-warning btn-sm whitespace-nowrap"
+              >
+                覆盖上传
+              </button>
+            </div>
+          </Modal>
+        )
+      })()}
 
       {/* 删除二次确认弹窗(2026-12-16 迁统一 Modal: 按钮+遮罩+ESC 三退路) */}
       {confirmState && (

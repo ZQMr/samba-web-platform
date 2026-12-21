@@ -69,6 +69,11 @@ func Open(path string) (*sql.DB, error) {
 	if err := migrate(db, "010"); err != nil {
 		return nil, err
 	}
+	// 011_upload_overwrite.sql 显式覆盖上传(2026-12-21): uploads.overwrite 标志列。
+	// ⚠ 同样必须在此登记 — 白名单机制, 漏登记 = 文件躺在 embed 里永远不执行。
+	if err := migrate(db, "011"); err != nil {
+		return nil, err
+	}
 	return db, nil
 }
 

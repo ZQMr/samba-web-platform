@@ -9,10 +9,12 @@
 //     8MB 片 <100ms 无感)。
 //
 // 协议(与后端 DESISIONS H 节一致):
-//   POST /api/uploads/init {share_id,path,total_size,chunk_count} → uploadId
+//   POST /api/uploads/init {share_id,path,total_size,chunk_count,overwrite} → uploadId
 //   PUT  /api/uploads/{id}/chunks/{index}  body=分片二进制, X-Chunk-Sha256 头
 //   GET  /api/uploads/{id}/status → {received,missing}
 //   POST /api/uploads/{id}/complete
+//   overwrite(2026-12-21 显式覆盖): true 时同名已存在文件在合并阶段被原子
+//   替换(调用方负责先弹确认框, 见 Files.tsx); 缺省 false = 同名拒绝(既有语义)。
 
 export const CHUNK_SIZE = 32 * 1024 * 1024 // 32MB, 与后端 ChunkSize 一致(2026-12-09 问题四)
 const MAX_CONCURRENT = 3
@@ -73,6 +75,8 @@ export class ChunkUploader {
   private targetPath: string
   private csrfToken: string
   private onProgress: ProgressFn
+  // overwrite 显式覆盖(2026-12-21): 构造时传入, init 请求体带上; 缺省 false。
+  private overwrite: boolean
   private abortCtrl: AbortController | null = null
   private paused = false
   // run() 合并轮询超窗转 merging 时置真(2026-12-13): start() 据此不把任务
@@ -87,12 +91,14 @@ export class ChunkUploader {
     targetPath: string,
     csrfToken: string,
     onProgress: ProgressFn,
+    overwrite = false,
   ) {
     this.file = file
     this.shareId = shareId
     this.targetPath = targetPath
     this.csrfToken = csrfToken
     this.onProgress = onProgress
+    this.overwrite = overwrite
     this.task = {
       uploadId: '',
       fileName: file.name,
@@ -154,6 +160,7 @@ export class ChunkUploader {
           path: this.targetPath,
           total_size: this.file.size,
           chunk_count: this.task.chunkCount,
+          overwrite: this.overwrite,
         }),
       },
     )
