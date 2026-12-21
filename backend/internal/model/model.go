@@ -44,6 +44,11 @@ type Share struct {
 	ReadOnly    bool      `json:"read_only"`
 	Description string    `json:"description"`
 	Status      string    `json:"status"` // active | inactive (配置态, 非探测态)
+	// StoragePool 存储池人工分组键(009 迁移, 2026-12-21): 同键共享视为位于
+	// 同一底层存储池, 前端统计条按池去重后容量只计一次。
+	// 空 = 未人工分组(后端以 statfs Fsid 派生设备级/导出级标识兜底;
+	// 同池不同导出必须配人工键 — 详见 operator.poolKeyFor 注释)。
+	StoragePool string    `json:"storage_pool,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
@@ -63,17 +68,24 @@ type DiskUsage struct {
 	TotalBytes int64 `json:"total_bytes"`
 	UsedBytes  int64 `json:"used_bytes"`
 	FreeBytes  int64 `json:"free_bytes"`
+	// PoolKey 底层存储池标识(2026-12-21 容量去重): 同一底层池/文件系统的多个
+	// 共享取到同一键, 前端统计条据此只计一次。空串 = 无法可靠区分(各自独立计)。
+	// 解析优先级见 operator.poolKeyFor。纯附加字段, 不改三个容量字段语义。
+	PoolKey string `json:"pool_key,omitempty"`
 }
 
 // ShareView 共享列表 API 返回视图(元数据+实时探测状态)。
 type ShareView struct {
-	ShareID    string      `json:"share_id"`
-	Name       string      `json:"name"`
-	MountPoint string      `json:"mount_point"`
-	ReadOnly   bool        `json:"read_only"`
-	Online     bool        `json:"online"` // statfs 探测结果
-	CanWrite   bool        `json:"can_write"`
-	DiskUsage  *DiskUsage  `json:"disk_usage,omitempty"`
+	ShareID     string     `json:"share_id"`
+	Name        string     `json:"name"`
+	MountPoint  string     `json:"mount_point"`
+	ReadOnly    bool       `json:"read_only"`
+	Online      bool       `json:"online"` // statfs 探测结果
+	CanWrite    bool       `json:"can_write"`
+	// StoragePool 人工分组键透传(统计条主要消费 disk_usage.pool_key,
+	// 此字段仅供运维核对分组配置; 空时 JSON 省略)。
+	StoragePool string     `json:"storage_pool,omitempty"`
+	DiskUsage   *DiskUsage `json:"disk_usage,omitempty"`
 }
 
 // AuditEvent 审计事件。写入独立审计库, append-only。

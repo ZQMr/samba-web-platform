@@ -3,6 +3,7 @@ import { api, ShareView } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { getViewMode, setViewMode, ViewMode } from '../lib/view'
 import { formatBytes } from '../lib/format'
+import { computeStats } from '../lib/stats'
 import AppHeader from '../components/AppHeader'
 import CapacityBar from '../components/CapacityBar'
 import ChangePasswordModal from '../components/ChangePasswordModal'
@@ -67,26 +68,11 @@ export default function SharesPage() {
   // 容量条每 5s 自动刷新(2026-12-13): 平台外增删文件后无需手动刷新页面。
   useSharesUsagePolling(shares.length, setShares)
 
-  // 轻量统计(纯前端汇总, 不新增后端): 在线数/总容量/已用/剩余。
-  // disk_usage 为 null(离线盘)的跳过; 全 null 时 hasUsage=false, 容量显示 --。
-  const stats = useMemo(() => {
-    let online = 0
-    let total = 0
-    let used = 0
-    let free = 0
-    let hasUsage = false
-    for (const s of shares) {
-      if (s.online) online += 1
-      const u = s.disk_usage
-      if (u && u.total_bytes > 0) {
-        hasUsage = true
-        total += u.total_bytes
-        used += u.used_bytes
-        free += u.free_bytes
-      }
-    }
-    return { online, total, used, free, hasUsage }
-  }, [shares])
+  // 统计条汇总(2026-12-21 存储池去重): 纯函数 computeStats 见 lib/stats.ts。
+  // 同一底层存储池的多个共享只计一次容量(按 pool_key/storage_pool 去重),
+  // 无标识的共享各自独立计入; disk_usage 为 null(离线盘)的跳过;
+  // 零容量/NaN 容错, 全无效时 hasUsage=false 显示 --。在线计数与卡片容量不变。
+  const stats = useMemo(() => computeStats(shares), [shares])
 
   return (
     <div className="shares-shell relative min-h-screen">

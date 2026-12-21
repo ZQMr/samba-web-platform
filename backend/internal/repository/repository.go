@@ -167,7 +167,7 @@ func (r *ShareRepo) Upsert(s *model.Share) error {
 }
 
 func (r *ShareRepo) ListActive() ([]model.Share, error) {
-	rows, err := r.db.Query(`SELECT share_id,name,samba_share,mount_point,read_only,description,status,created_at,updated_at
+	rows, err := r.db.Query(`SELECT share_id,name,samba_share,mount_point,read_only,description,status,storage_pool,created_at,updated_at
 		FROM shares WHERE status='active' ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -178,7 +178,7 @@ func (r *ShareRepo) ListActive() ([]model.Share, error) {
 		var s model.Share
 		var ro int
 		var created, updated string
-		if err := rows.Scan(&s.ShareID, &s.Name, &s.SambaShare, &s.MountPoint, &ro, &s.Description, &s.Status, &created, &updated); err != nil {
+		if err := rows.Scan(&s.ShareID, &s.Name, &s.SambaShare, &s.MountPoint, &ro, &s.Description, &s.Status, &s.StoragePool, &created, &updated); err != nil {
 			return nil, err
 		}
 		s.ReadOnly = i2b(ro)
@@ -196,9 +196,9 @@ func (r *ShareRepo) GetByID(shareID string) (*model.Share, error) {
 	var s model.Share
 	var ro int
 	var created, updated string
-	err := r.db.QueryRow(`SELECT share_id,name,samba_share,mount_point,read_only,description,status,created_at,updated_at
+	err := r.db.QueryRow(`SELECT share_id,name,samba_share,mount_point,read_only,description,status,storage_pool,created_at,updated_at
 		FROM shares WHERE share_id=?`, shareID).
-		Scan(&s.ShareID, &s.Name, &s.SambaShare, &s.MountPoint, &ro, &s.Description, &s.Status, &created, &updated)
+		Scan(&s.ShareID, &s.Name, &s.SambaShare, &s.MountPoint, &ro, &s.Description, &s.Status, &s.StoragePool, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

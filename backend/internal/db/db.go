@@ -58,6 +58,17 @@ func Open(path string) (*sql.DB, error) {
 	if err := migrate(db, "008"); err != nil {
 		return nil, err
 	}
+	// 009_storage_pool.sql 容量统计存储池分组键(2026-12-21): shares.storage_pool
+	// ⚠ 本函数是按前缀白名单逐个显式补跑的 — 新增 migration 必须在这里登记,
+	//   否则文件躺在 embed 里也永远不会执行(2026-12-21 实锤翻车一次)。
+	if err := migrate(db, "009"); err != nil {
+		return nil, err
+	}
+	// 010_storage_pool_seed.sql 同池分组键种子(2026-12-21): 只填 storage_pool=''
+	// 的内置测试共享行, 已有值不覆盖(生产环境人工键优先)。
+	if err := migrate(db, "010"); err != nil {
+		return nil, err
+	}
 	return db, nil
 }
 

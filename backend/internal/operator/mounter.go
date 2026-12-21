@@ -5,6 +5,7 @@ package operator
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -71,7 +72,41 @@ func (m *Mounter) Usage(ctx context.Context, sh model.Share) *model.DiskUsage {
 	return usage
 }
 
+// poolKeyFor 派生底层存储池标识, 供前端统计条对同池共享去重(2026-12-21)。
+//
+// 实测结论(2026-12-21, .68 swp-web 容器 9 个 CIFS 挂载):
+//   - CIFS 的 statfs f_type 实为 0xFE534D42(GNU stat 称其 smb2; 注意不是
+//     旧式 SMB_SUPER_MAGIC 0xFF534D42 — 本函数初版写错过该常量, 排除分支
+//     从未命中, 反而验证了 fsid 兜底路径的行为);
+//   - CIFS Fsid 是"服务器+导出"级稳定标识: 重挂载/容器 recreate 后取值不变
+//     (实测跨容器一致), 但同一底层池的多个导出 Fsid 互不相同(fnOS 三共享
+//     GAME/Local-Fnos/Monster 的 statfs 容量逐字节一致而 Fsid 各不相同)。
+//   所以 Fsid 能标识"同一导出", 标识不了"同一存储池" — 同池不同导出必须靠
+//   人工键 shares.storage_pool 分组(如 fnOS 三共享的 fnos41-vol1); 本函数
+//   绝不拿"容量数字相等"猜分组(两块独立同型号盘会被误并)。
+//
+// 优先级:
+//  1. shares.storage_pool 非空 → "pool:<值>"(人工分组键, 最高优先级)
+//  2. statfs Fsid 非全零 → "fsid:<f_type>-<fsid>"(本地文件系统=设备级标识,
+//     同设备多挂载点/同目录 bind mount 同值; CIFS=导出级标识, 同一导出被
+//     两个共享行重复挂载时同值可去重, 不同导出各自独立)
+//  3. 其余(Fsid 全零, 如部分 NFS 配置) → ""(各自独立计入, 等同旧行为)
+func poolKeyFor(sh model.Share, st *unix.Statfs_t) string {
+	if sh.StoragePool != "" {
+		return "pool:" + sh.StoragePool
+	}
+	if st == nil {
+		return ""
+	}
+	if st.Fsid.Val[0] == 0 && st.Fsid.Val[1] == 0 {
+		return ""
+	}
+	return fmt.Sprintf("fsid:%x-%08x%08x", st.Type, uint32(st.Fsid.Val[0]), uint32(st.Fsid.Val[1]))
+}
+
 // probeUsage 执行一次带超时的 statfs 容量采集(与 probe 同样的僵死防护)。
+// 同一次 statfs 顺带派生 PoolKey(同一次系统调用, 无额外开销, 且保证
+// 容量与池标识来自同一时刻的同一挂载点)。
 func (m *Mounter) probeUsage(ctx context.Context, sh model.Share) *model.DiskUsage {
 	type result struct{ u *model.DiskUsage }
 	ch := make(chan result, 1)
@@ -89,7 +124,12 @@ func (m *Mounter) probeUsage(ctx context.Context, sh model.Share) *model.DiskUsa
 		if used < 0 {
 			used = 0
 		}
-		ch <- result{&model.DiskUsage{TotalBytes: total, UsedBytes: used, FreeBytes: int64(st.Bavail) * size}}
+		ch <- result{&model.DiskUsage{
+			TotalBytes: total,
+			UsedBytes:  used,
+			FreeBytes:  int64(st.Bavail) * size,
+			PoolKey:    poolKeyFor(sh, &st),
+		}}
 	}()
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()

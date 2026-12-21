@@ -45,13 +45,14 @@ func (s *ShareService) ListForUser(ctx context.Context, userID string) ([]model.
 			continue // 授权了但共享已下线/删除 → 不展示
 		}
 		out = append(out, model.ShareView{
-			ShareID:    sh.ShareID,
-			Name:       sh.Name,
-			MountPoint: sh.MountPoint,
-			ReadOnly:   sh.ReadOnly,
-			Online:     s.mounter.IsOnline(ctx, sh),
-			CanWrite:   a.CanWrite && !sh.ReadOnly,
-			DiskUsage:  s.mounter.Usage(ctx, sh),
+			ShareID:     sh.ShareID,
+			Name:        sh.Name,
+			MountPoint:  sh.MountPoint,
+			ReadOnly:    sh.ReadOnly,
+			Online:      s.mounter.IsOnline(ctx, sh),
+			CanWrite:    a.CanWrite && !sh.ReadOnly,
+			StoragePool: sh.StoragePool,
+			DiskUsage:   s.mounter.Usage(ctx, sh),
 		})
 	}
 	return out, nil
