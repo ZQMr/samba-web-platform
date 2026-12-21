@@ -29,6 +29,7 @@ export type IconName =
   | 'grid'
   | 'list'
   | 'database'
+  | 'search'
 
 const PATHS: Record<IconName, ReactNode> = {
   trash: (
@@ -140,6 +141,13 @@ const PATHS: Record<IconName, ReactNode> = {
       <ellipse cx="12" cy="5" rx="9" ry="3" />
       <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
       <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+    </>
+  ),
+  // 搜索(2026-12-21 文件名搜索): 放大镜, 与现有 stroke 风格一致。
+  search: (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="m21 21-4.3-4.3" />
     </>
   ),
 }

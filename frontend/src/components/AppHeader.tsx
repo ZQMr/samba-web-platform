@@ -17,13 +17,21 @@ interface Props {
   left?: React.ReactNode
   // 手机端抽屉里是否显示改密按钮(仅 Shares 页需要)
   onChangePwd?: () => void
+  // 搜索入口的当前共享 ID(2026-12-21 文件名搜索): 传入(Files 页)时搜索页
+  // 默认"仅当前共享"、可勾选切全局; 不传(Shares 等页)直接全局搜索。
+  searchShareId?: string
 }
 
-export default function AppHeader({ title, back, left, onChangePwd }: Props) {
+export default function AppHeader({ title, back, left, onChangePwd, searchShareId }: Props) {
   const { user, logout } = useAuth()
   const [open, setOpen] = useState(false)
 
   const close = () => setOpen(false)
+
+  // 搜索入口链接(2026-12-21): 带当前共享参数时搜索页默认限定该共享。
+  const searchHref = searchShareId
+    ? `/search?share=${encodeURIComponent(searchShareId)}`
+    : '/search'
 
   // 抽屉内的通用条目样式(图标+文字横排)
   const itemCls =
@@ -40,7 +48,14 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
         </div>
 
         {/* 右(桌面端): 图标化入口 */}
-        <div className="hidden items-center gap-1 md:flex">
+        {/* flex-wrap(2026-12-21 搜索轮): 窄桌面宽度(768~1279)下入口自动换行,
+            杜绝横向溢出(该区间基线本已挤压溢出, 搜索入口再加一员); ≥1280
+            单行排布行为不变, 手机端 md:hidden 抽屉布局不受影响。 */}
+        <div className="hidden flex-wrap items-center gap-1 md:flex">
+          {/* 搜索(2026-12-21): 图标按钮省横向空间, 全页面登录后可见 */}
+          <Link to={searchHref} className="btn btn-ghost btn-sm" title="搜索文件/目录" aria-label="搜索">
+            <Icon name="search" className="h-4 w-4" />
+          </Link>
           <Link to="/trash" className="btn btn-ghost btn-sm gap-1" title="回收站">
             <Icon name="trash" className="h-4 w-4" />
             <span className="whitespace-nowrap text-sm">回收站</span>
@@ -107,6 +122,11 @@ export default function AppHeader({ title, back, left, onChangePwd }: Props) {
       {open && (
         <div className="shares-drawer px-4 py-3 md:hidden">
           <nav className="flex flex-col gap-1">
+            {/* 搜索入口(2026-12-21): 抽屉首项, 点击即关 */}
+            <Link to={searchHref} onClick={close} className={itemCls}>
+              <Icon name="search" className="h-4 w-4 shrink-0" />
+              搜索
+            </Link>
             <Link to="/shares" onClick={close} className={itemCls}>
               <Icon name="server" className="h-4 w-4 shrink-0" />
               共享列表

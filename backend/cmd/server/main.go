@@ -112,6 +112,12 @@ func main() {
 	// 也可记进度); 路径安全/存在性在 ProgressService 内部走 fsafe 全链。
 	progressSvc := service.NewProgressService(bizDB, shareRepoAdapter, accessRepoAdapter)
 
+	// 文件/目录名搜索(2026-12-21): 实时有限扫描, 无索引无后台任务。
+	// 依赖三件套: ShareRepo(共享元数据) + RBACService(可读共享列表/目录级
+	// ACL/命中复核, fail-closed) + Mounter(IsOnline 预检, 离线共享不扫描
+	// — 僵死 CIFS 上 ReadDir 会 hang 在内核态)。
+	searchSvc := service.NewSearchService(shareRepo, rbacSvc, mounter)
+
 	// 认证 provider(可插拔)
 	provider, err := auth.NewProvider(cfg.Auth.Provider, userRepo, cfg.Auth.BcryptCost)
 	if err != nil {
@@ -127,26 +133,27 @@ func main() {
 	streamSec := handler.DeriveStreamKey([]byte(cfg.Auth.SecretKey))
 
 	api := &handler.API{
-		Cfg:      cfg,
-		Provider: provider,
-		Users:    userRepo,
-		Sessions: sessionSvc,
-		Shares:   shareSvc,
-		Files:    fileSvc,
-		Writes:   writeSvc,
-		Trash:    trashSvc,
-		Transfers: transferSvc,
-		Progress:   progressSvc,
-		Uploads:  uploadSvc,
-		Audit:    auditLogger,
-		CSRFSec:  csrfSec,
-		StreamSec: streamSec,
+		Cfg:         cfg,
+		Provider:    provider,
+		Users:       userRepo,
+		Sessions:    sessionSvc,
+		Shares:      shareSvc,
+		Files:       fileSvc,
+		Writes:      writeSvc,
+		Trash:       trashSvc,
+		Transfers:   transferSvc,
+		Progress:    progressSvc,
+		Search:      searchSvc,
+		Uploads:     uploadSvc,
+		Audit:       auditLogger,
+		CSRFSec:     csrfSec,
+		StreamSec:   streamSec,
 		StreamAudit: streamaudit.New(streamaudit.DefaultWindow),
-		RBAC:     rbacSvc,
-		Roles:    roleRepo,
-		RoleAccess: roleAccessRepo,
-		UserRoles:  userRoleRepo,
-		Logger:   logger,
+		RBAC:        rbacSvc,
+		Roles:       roleRepo,
+		RoleAccess:  roleAccessRepo,
+		UserRoles:   userRoleRepo,
+		Logger:      logger,
 	}
 
 	mux := http.NewServeMux()

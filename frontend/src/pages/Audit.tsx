@@ -29,6 +29,9 @@ const ACTION_LABELS: Record<string, string> = {
   share_list: '共享列表',
   browse: '浏览目录',
   browse_failed: '浏览失败',
+  // 搜索(2026-12-21 文件名搜索): 每请求一条, detail 带 q/结果数/truncated/耗时
+  search: '文件搜索',
+  search_failed: '搜索失败',
   download: '下载',
   download_failed: '下载失败',
   stream_play: '在线播放',

@@ -40,21 +40,24 @@ type API struct {
 	// 用于本地播放器临时直链的 HMAC 签名与校验。
 	StreamSec []byte
 	// RBAC 权限解析服务(2026-12-11): IsAdmin/角色管理接口的唯一权威源。
-	RBAC       *service.RBACService
+	RBAC *service.RBACService
 	// Trash 回收站服务(2026-12-12 Soft Delete)。
-	Trash      *service.TrashService
+	Trash *service.TrashService
 	// Transfers 移动/复制服务(2026-12-16): 同共享移动同步 + 复制/跨共享异步任务。
-	Transfers  *service.TransferService
+	Transfers *service.TransferService
 	// Progress 网页播放进度记忆/断点续播(2026-12-16): 按用户隔离的播放位置。
-	Progress   *service.ProgressService
+	Progress *service.ProgressService
+	// Search 文件/目录名搜索(2026-12-21): 实时有限扫描(超时+条目+深度+结果
+	// 四重上限), 无索引无后台任务; 权限与浏览同源(RBAC+目录级ACL+fsafe)。
+	Search *service.SearchService
 	// StreamAudit 流媒体审计节流器(2026-12-21): 网页在线播放(mode=stream)与
 	// 直链拉流的 Range 重复请求按 user+share+path+action 时间窗去重,
 	// 窗口内只记一条审计; 真正下载动作永不经过节流器。
 	StreamAudit *streamaudit.Throttle
-	Roles      *repository.RoleRepo
-	RoleAccess *repository.RoleAccessRepo
-	UserRoles  *repository.UserRoleRepo
-	Logger     *slog.Logger
+	Roles       *repository.RoleRepo
+	RoleAccess  *repository.RoleAccessRepo
+	UserRoles   *repository.UserRoleRepo
+	Logger      *slog.Logger
 }
 
 // Register 注册所有路由。公开端点直接挂; /api/ 前缀挂会话+CSRF 链。
@@ -76,6 +79,9 @@ func (a *API) Register(mux *http.ServeMux) {
 	authed.HandleFunc("GET /api/csrf", a.csrf)
 	authed.HandleFunc("GET /api/audit", a.audit)
 	authed.HandleFunc("GET /api/shares", a.shares)
+	// 文件/目录名搜索(2026-12-21): GET 免 CSRF; 全局搜索只遍历 RBAC 可读共享,
+	// 目录级 ACL 过滤+超时/条目/深度/结果四重上限全在 service 层(fail-closed)。
+	authed.HandleFunc("GET /api/search", a.search)
 	// 轻量容量轮询(2026-12-13): 前端每 5s 拉一次 {share_id, disk_usage},
 	// 走 mounter.Usage 的 singleflight+TTL 缓存, 防 CIFS 探针击穿。
 	authed.HandleFunc("GET /api/shares/usage", a.sharesUsage)
