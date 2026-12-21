@@ -16,7 +16,9 @@ import (
 )
 
 // uploadInit 处理 POST /api/uploads/init
-// body: {"share_id":"...","path":"...","total_size":123,"chunk_count":2}
+// body: {"share_id":"...","path":"...","total_size":123,"chunk_count":2,"overwrite":false}
+// overwrite(2026-12-21 显式覆盖): true 时同名已存在文件在合并阶段被原子替换;
+// 缺省 false = 既有语义(同名拒绝)。权限/路径校验与普通上传完全一致。
 func (a *API) uploadInit(w http.ResponseWriter, r *http.Request) {
 	sess, _ := middleware.SessionUser(r.Context())
 
@@ -25,6 +27,7 @@ func (a *API) uploadInit(w http.ResponseWriter, r *http.Request) {
 		Path       string `json:"path"`
 		TotalSize  int64  `json:"total_size"`
 		ChunkCount int    `json:"chunk_count"`
+		Overwrite  bool   `json:"overwrite"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
@@ -35,7 +38,7 @@ func (a *API) uploadInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, resumed, err := a.Uploads.Init(sess.UserID, req.ShareID, req.Path, req.TotalSize, req.ChunkCount)
+	info, resumed, err := a.Uploads.Init(sess.UserID, req.ShareID, req.Path, req.TotalSize, req.ChunkCount, req.Overwrite)
 	if err != nil {
 		a.auditUpload(r, sess.UserID, sess.Username, "upload_init_failed", req.ShareID,
 			"path="+req.Path+" size="+itoa64(req.TotalSize)+" err="+err.Error(), false)
@@ -46,8 +49,11 @@ func (a *API) uploadInit(w http.ResponseWriter, r *http.Request) {
 	if resumed {
 		action = "upload_init_resumed"
 	}
-	a.auditUpload(r, sess.UserID, sess.Username, action, req.ShareID,
-		"upload="+info.UploadID+" path="+req.Path+" resumed="+boolStr(resumed), true)
+	initDetail := "upload=" + info.UploadID + " path=" + req.Path + " resumed=" + boolStr(resumed)
+	if req.Overwrite {
+		initDetail += " overwrite=1"
+	}
+	a.auditUpload(r, sess.UserID, sess.Username, action, req.ShareID, initDetail, true)
 	writeJSON(w, http.StatusOK, info)
 }
 

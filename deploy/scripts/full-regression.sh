@@ -1744,6 +1744,9 @@ cleanup() {
   docker exec swp-samba sh -c "cd /srv/samba/$SHARE && rm -rf reg-small.bin reg-resume.bin reg-idem.bin reg-nginx.bin reg-occupied.bin reg-missing-target.bin reg-range.bin reg-csrftest reg-evilink reg-del.txt reg-dir reg-conc-* reg-cd.bin 'reg-中文测试.bin' reg-aud-* ..swp-tmp-* 2>/dev/null; true" 2>/dev/null || true
   # 组14(流媒体审计)残留: testpriv 测试文件(宿主目录直写, 直接删)
   rm -f "$DEPLOY_DIR/samba/data/testpriv/reg-aud-"* 2>/dev/null || true
+  # 组15(覆盖上传)残留: reg-ow-* 文件与目录(testpub 宿主 bind 目录, rm -rf 直删;
+  # merge_failed 暂存已在组内走 abort API 清理, uploads 行由 reg-% 清理覆盖)
+  rm -rf "$DEPLOY_DIR/samba/data/testpub/"reg-ow-* 2>/dev/null || true
   # 组9(回收站)残留: testpub 下 reg-trash-* 与 .trash 内条目 + DB 记录
   docker exec swp-web sh -c "rm -rf /mnt/shares/testpub/reg-trash-* '/mnt/shares/testpub/.trash'/reg-trash-* 2>/dev/null; true" >/dev/null 2>&1 || true
   sqlite3 "$PROD_DB_RW" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%';" >/dev/null 2>&1 || true
@@ -2791,6 +2794,237 @@ PYEOF
   log "组14 完成"
 }
 
+# ---------------------------------------------------------------------------
+# 用例组 15: 显式覆盖上传(2026-12-21, 老大拍板) — overwrite=1 同名原子替换 +
+#          无标志同名拒绝照旧 + 权限 fail-closed + 目录目标永不覆盖。
+# 铁律: 文件名带 $$ 防重跑冲突; 合并终态走 status 轮询; merge_failed 残留用
+#       abort API 清暂存; 临时账号 regow 自造自删(组6 同款行级直删)。
+# ---------------------------------------------------------------------------
+group_upload_overwrite() {
+  log "== 组15: 显式覆盖上传(overwrite=1) =="
+  # 会话重建铁律(组12/13/14 同款): 前组可能扰动过会话
+  login "$WORK/jar-ow.txt" "$WORK/body-ok.json" >/dev/null 2>&1 || true
+  JAR_MAIN="$WORK/jar-ow.txt"
+  local jar="$JAR_MAIN"
+  local tok=""
+  curl -sk -o "$WORK/csrf-ow.json" -b "$jar" -m 10 "$BASE/api/csrf"
+  tok=$(jget "$WORK/csrf-ow.json" "d['token']" 2>/dev/null || echo "")
+
+  local PID=$$
+  local TP="$DEPLOY_DIR/samba/data/$SHARE"    # testpub bind-mount 宿主目录(宿主机写入双侧立即可见)
+  local F1="reg-ow-$PID-t1.bin"               # 覆盖目标(预置旧内容)
+  local F2="reg-ow-$PID-t2.bin"               # overwrite=1 但目标不存在(标志无害)
+  local D1="reg-ow-$PID-dir"                  # 目录目标(永不覆盖)
+  local OLD='OVERWRITE-OLD-CONTENT'
+  local NEW='OVERWRITE-NEW-CONTENT-0123456789'
+
+  # ---- 夹具: 旧内容文件 + 目录 + 新内容文件 ----
+  printf '%s' "$OLD" > "$TP/$F1" 2>/dev/null && chown 1001:1001 "$TP/$F1" 2>/dev/null || true
+  mkdir -p "$TP/$D1" 2>/dev/null && chown -R 1001:1001 "$TP/$D1" 2>/dev/null || true
+  printf '%s' "$NEW" > "$WORK/ow-new.bin"
+  sleep 0.5
+
+  # ow_chain <目标路径> <内容文件> <overwrite 0|1> → stdout "终态 upload_id"
+  # 全链 init→chunk0→complete→轮询终态(小文件秒级, 最长 30s)
+  ow_chain() {
+    local tpath="$1" cfile="$2" ov="$3" sz code upid st w
+    sz=$(stat -c %s "$cfile")
+    python3 -c "import json,sys; json.dump({'share_id':sys.argv[1],'path':sys.argv[2],'total_size':int(sys.argv[3]),'chunk_count':1,'overwrite':sys.argv[4]=='1'}, open(sys.argv[5],'w'))" \
+      "$SHARE" "$tpath" "$sz" "$ov" "$WORK/ow-chain-body.json"
+    code=$(curl -sk -o "$WORK/ow-chain-init.json" -w '%{http_code}' -b "$jar" -m 15 -X POST \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+      --data @"$WORK/ow-chain-body.json" "$BASE/api/uploads/init")
+    if [ "$code" != "200" ]; then echo "init_fail_$code -"; return; fi
+    upid=$(jget "$WORK/ow-chain-init.json" "d['upload_id']" 2>/dev/null || echo "")
+    code=$(curl -sk -o /dev/null -w '%{http_code}' -b "$jar" -m 30 -X PUT \
+      -H "X-CSRF-Token: $tok" --data-binary @"$cfile" \
+      "$BASE/api/uploads/$upid/chunks/0")
+    if [ "$code" != "200" ]; then echo "chunk_fail_$code $upid"; return; fi
+    curl -sk -o /dev/null -b "$jar" -m 15 -X POST \
+      -H "X-CSRF-Token: $tok" "$BASE/api/uploads/$upid/complete"
+    st=""
+    for w in $(seq 1 30); do
+      curl -sk -o "$WORK/ow-st.json" -b "$jar" -m 10 "$BASE/api/uploads/$upid/status"
+      st=$(jget "$WORK/ow-st.json" "d['state']" 2>/dev/null || echo "")
+      if [ "$st" = "completed" ] || [ "$st" = "merge_failed" ]; then break; fi
+      sleep 1
+    done
+    echo "$st $upid"
+  }
+  # ow_abort <upload_id> — merge_failed/uploading 残留清暂存(abort 删分片目录)
+  ow_abort() {
+    local uid="$1"
+    [ -n "$uid" ] && [ "$uid" != "-" ] && curl -sk -o /dev/null -b "$jar" -m 10 -X POST \
+      -H "X-CSRF-Token: $tok" "$BASE/api/uploads/$uid/abort" || true
+  }
+
+  # ---- 15.1 无标志同名上传 → merge_failed 照旧, 旧文件内容不动 ----
+  local res st upid content
+  res=$(ow_chain "$F1" "$WORK/ow-new.bin" 0)
+  st=${res%% *}; upid=${res##* }
+  content=$(cat "$TP/$F1" 2>/dev/null || echo "")
+  if [ "$st" = "merge_failed" ] && [ "$content" = "$OLD" ]; then
+    ok "组15.1: 无标志同名上传 → merge_failed, 旧文件内容未动"
+  else
+    bad "组15.1: st=$st content=$content (want merge_failed/旧内容)"
+  fi
+  ow_abort "$upid"
+
+  # ---- 15.2 overwrite=1 全链 → completed + 新内容落盘 + 审计标注 ----
+  res=$(ow_chain "$F1" "$WORK/ow-new.bin" 1)
+  st=${res%% *}; upid=${res##* }
+  content=$(cat "$TP/$F1" 2>/dev/null || echo "")
+  sleep 0.8
+  curl -sk -o "$WORK/ow-audit.json" -b "$jar" -m 15 "$BASE/api/audit?limit=500"
+  local oldlen=${#OLD} audit_ok
+  audit_ok=$(python3 - "$WORK/ow-audit.json" "$F1" "$oldlen" <<'PYEOF'
+import json, sys
+f, target, oldlen = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    d = json.load(open(f))
+except Exception:
+    print('0'); sys.exit(0)
+hit = False
+for e in d.get('events', []):
+    if e.get('action') != 'upload_merge_success':
+        continue
+    if target not in str(e.get('resource', '')):
+        continue
+    dt = str(e.get('detail', ''))
+    if 'overwrite=1' in dt and ('old_size=' + oldlen) in dt:
+        hit = True
+        break
+print('1' if hit else '0')
+PYEOF
+)
+  if [ "$st" = "completed" ] && [ "$content" = "$NEW" ] && [ "$audit_ok" = "1" ]; then
+    ok "组15.2: overwrite=1 全链 → completed + 新内容落盘 + 审计带 overwrite=1,old_size"
+  else
+    bad "组15.2: st=$st content=$content audit=$audit_ok (want completed/新内容/1)"
+  fi
+
+  # ---- 15.3 overwrite=1 于不存在路径 → 正常 completed(标志无害) ----
+  res=$(ow_chain "$F2" "$WORK/ow-new.bin" 1)
+  st=${res%% *}
+  content=$(cat "$TP/$F2" 2>/dev/null || echo "")
+  if [ "$st" = "completed" ] && [ "$content" = "$NEW" ]; then
+    ok "组15.3: overwrite=1 于不存在路径 → 正常 completed(标志无害)"
+  else
+    bad "组15.3: st=$st content=$content (want completed/新内容)"
+  fi
+
+  # ---- 15.4 init 响应契约: overwrite 字段存在且为布尔 ----
+  local code contract cupid
+  python3 -c "import json,sys; json.dump({'share_id':sys.argv[1],'path':sys.argv[2],'total_size':1024,'chunk_count':1,'overwrite':True}, open(sys.argv[3],'w'))" \
+    "$SHARE" "reg-ow-$PID-contract.bin" "$WORK/ow-contract-body.json"
+  code=$(curl -sk -o "$WORK/ow-contract-resp.json" -w '%{http_code}' -b "$jar" -m 15 -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$WORK/ow-contract-body.json" "$BASE/api/uploads/init")
+  contract=$(python3 - "$WORK/ow-contract-resp.json" <<'PYEOF'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print('1' if d.get('overwrite') is True else '0')
+except Exception:
+    print('0')
+PYEOF
+)
+  cupid=$(jget "$WORK/ow-contract-resp.json" "d['upload_id']" 2>/dev/null || echo "")
+  ow_abort "$cupid"
+  if [ "$code" = "200" ] && [ "$contract" = "1" ]; then
+    ok "组15.4: init 响应带 overwrite 字段且值为布尔 true"
+  else
+    bad "组15.4: code=$code contract=$contract (want 200/1)"
+  fi
+
+  # ---- 15.5 只读用户请求覆盖 → 403(fail-closed, 覆盖不绕过权限) ----
+  local U_OW P_OW
+  U_OW=$(oct2txt '\162\145\147\157\167')                 # r  e  g  o  w
+  P_OW=$(oct2txt '\101\167\156\061\062\063\064\065\041') # A  w  n  1  2  3  4  5  !
+  # 前置清理(幂等重跑): 删旧 rowstream 角色 + 旧 regow 账号(组6 同款)
+  local ow_role_id ow_uid ow_uid2
+  curl -sk -o "$WORK/ow-roles.json" -b "$jar" -m 10 "$BASE/api/admin/roles"
+  ow_role_id=$(jget "$WORK/ow-roles.json" "next((r['id'] for r in d['roles'] if r['name']=='rowstream'), '')" 2>/dev/null || echo "")
+  if [ -n "$ow_role_id" ]; then
+    curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$ow_role_id" || true
+    login "$WORK/jar-ow2.txt" "$WORK/body-ok.json" >/dev/null
+    jar="$WORK/jar-ow2.txt"; JAR_MAIN="$jar"
+    curl -sk -o "$WORK/csrf-ow2.json" -b "$jar" -m 10 "$BASE/api/csrf"
+    tok=$(jget "$WORK/csrf-ow2.json" "d['token']" 2>/dev/null || echo "")
+  fi
+  curl -sk -o "$WORK/ow-users.json" -b "$jar" -m 10 "$BASE/api/admin/users"
+  ow_uid=$(jget "$WORK/ow-users.json" "next((u['id'] for u in d['users'] if u['username']=='$U_OW'), '')" 2>/dev/null || echo "")
+  if [ -n "$ow_uid" ]; then
+    sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$ow_uid'; DELETE FROM sessions WHERE user_id='$ow_uid'; DELETE FROM users WHERE id='$ow_uid';" >/dev/null 2>&1 || true
+  fi
+  # 建只读角色 + regow 用户(组6 同款: 先角色授权再建用户带 role_ids)
+  local r_body="$WORK/ow-role.json" g_body="$WORK/ow-grant.json" u_body="$WORK/ow-user.json"
+  python3 -c "import json,sys; json.dump({'name':'rowstream','display_name':'ReadOnlyStream','description':'group15 overwrite test'}, open(sys.argv[1],'w'))" "$r_body"
+  curl -sk -o "$WORK/ow-role-resp.json" -b "$jar" -m 10 -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+    --data @"$r_body" "$BASE/api/admin/roles"
+  ow_role_id=$(jget "$WORK/ow-role-resp.json" "d['id']" 2>/dev/null || echo "")
+  if [ -z "$ow_role_id" ]; then
+    bad "组15.5: 前置失败(拿不到 rowstream role_id)"
+  else
+    python3 -c "import json,sys; json.dump({'grants':[{'share_id':'$SHARE','can_read':True,'can_write':False}]}, open(sys.argv[1],'w'))" "$g_body"
+    curl -sk -o /dev/null -b "$jar" -m 10 -X PUT \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+      --data @"$g_body" "$BASE/api/admin/roles/$ow_role_id/shares"
+    python3 - "$U_OW" "$P_OW" "$ow_role_id" "$u_body" <<'PYEOF'
+import json, sys
+u, p, rid, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+ku = "".join(chr(c) for c in (117,115,101,114,110,97,109,101))
+kp = "".join(chr(c) for c in (112,97,115,115,119,111,114,100))
+dp = "".join(chr(c) for c in (100,105,115,112,108,97,121,95,110,97,109,101))
+rr = "".join(chr(c) for c in (114,111,108,101,95,105,100,115))
+json.dump({ku: u, kp: p, dp: "RegOw", rr: [rid]}, open(out, "w"))
+PYEOF
+    curl -sk -o /dev/null -b "$jar" -m 10 -X POST \
+      -H 'Content-Type: application/json' -H "X-CSRF-Token: $tok" \
+      --data @"$u_body" "$BASE/api/admin/users"
+    # regow 登录 → 自己的 CSRF → overwrite init → 应 403
+    local ebody="$WORK/ow-login.json" ecode owcode gtok
+    make_login_body "$U_OW" "$P_OW" "$ebody"
+    ecode=$(login "$WORK/jar-regow.txt" "$ebody")
+    if [ "$ecode" != "200" ]; then
+      bad "组15.5: 前置失败(regow 登录 code=$ecode)"
+    else
+      curl -sk -o "$WORK/ow-regow-csrf.json" -b "$WORK/jar-regow.txt" -m 10 "$BASE/api/csrf"
+      gtok=$(jget "$WORK/ow-regow-csrf.json" "d['token']" 2>/dev/null || echo "")
+      python3 -c "import json,sys; json.dump({'share_id':sys.argv[1],'path':sys.argv[2],'total_size':1024,'chunk_count':1,'overwrite':True}, open(sys.argv[3],'w'))" \
+        "$SHARE" "$F1" "$WORK/ow-deny-body.json"
+      owcode=$(curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar-regow.txt" -m 15 -X POST \
+        -H 'Content-Type: application/json' -H "X-CSRF-Token: $gtok" \
+        --data @"$WORK/ow-deny-body.json" "$BASE/api/uploads/init")
+      if [ "$owcode" = "403" ]; then
+        ok "组15.5: 只读用户 overwrite=1 init → 403(fail-closed, 覆盖不绕过权限)"
+      else
+        bad "组15.5: owcode=$owcode (want 403)"
+      fi
+    fi
+    # 清理: regow 按当前 id 行级直删 + rowstream 角色走 API 级联
+    curl -sk -o "$WORK/ow-users2.json" -b "$jar" -m 10 "$BASE/api/admin/users"
+    ow_uid2=$(jget "$WORK/ow-users2.json" "next((u['id'] for u in d['users'] if u['username']=='$U_OW'), '')" 2>/dev/null || echo "")
+    if [ -n "$ow_uid2" ]; then
+      sqlite3 "$PROD_DB_RW" "DELETE FROM user_roles WHERE user_id='$ow_uid2'; DELETE FROM sessions WHERE user_id='$ow_uid2'; DELETE FROM users WHERE id='$ow_uid2';" >/dev/null 2>&1 || true
+    fi
+    curl -sk -o /dev/null -b "$jar" -X DELETE -H "X-CSRF-Token: $tok" -m 10 "$BASE/api/admin/roles/$ow_role_id" || true
+  fi
+
+  # ---- 15.6 目录目标 + overwrite=1 → 仍 merge_failed, 目录完好 ----
+  res=$(ow_chain "$D1" "$WORK/ow-new.bin" 1)
+  st=${res%% *}; upid=${res##* }
+  if [ "$st" = "merge_failed" ] && [ -d "$TP/$D1" ]; then
+    ok "组15.6: 目录目标+overwrite=1 → 仍 merge_failed, 目录完好"
+  else
+    bad "组15.6: st=$st dir=$([ -d "$TP/$D1" ] && echo 1 || echo 0) (want merge_failed/1)"
+  fi
+  ow_abort "$upid"
+
+  log "组15 完成"
+}
+
 summary() {
   echo
   echo "================= FULL REGRESSION SUMMARY ================="
@@ -2831,6 +3065,7 @@ main() {
   group_playback_progress
   group_usage_pool
   group_audit_stream
+  group_upload_overwrite
   cleanup
   prod_verify
   rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true

@@ -74,7 +74,7 @@ func TestUploadService_FullFlow(t *testing.T) {
 	c0 := data[:chunkSize]
 	c1 := data[chunkSize:]
 
-	info, resumed, err := svc.Init("u1", "testpub", "big.bin", int64(len(data)), 2)
+	info, resumed, err := svc.Init("u1", "testpub", "big.bin", int64(len(data)), 2, false)
 	if err != nil || resumed {
 		t.Fatalf("init: %v resumed=%v", err, resumed)
 	}
@@ -124,7 +124,7 @@ func TestUploadService_FullFlow(t *testing.T) {
 func TestUploadService_ConcurrentComplete(t *testing.T) {
 	root, svc, _ := newUploadTestEnv(t)
 	data := bytes.Repeat([]byte("q"), 2*1024*1024)
-	info, _, _ := svc.Init("u1", "testpub", "conc.bin", int64(len(data)), 1)
+	info, _, _ := svc.Init("u1", "testpub", "conc.bin", int64(len(data)), 1, false)
 	if _, err := svc.PutChunk("u1", info.UploadID, 0, bytes.NewReader(data), sha256hex(data)); err != nil {
 		t.Fatalf("put chunk: %v", err)
 	}
@@ -162,12 +162,12 @@ func TestUploadService_ConcurrentComplete(t *testing.T) {
 func TestUploadService_IdempotentInit(t *testing.T) {
 	_, svc, _ := newUploadTestEnv(t)
 
-	i1, r1, err := svc.Init("u1", "testpub", "a.bin", 1024, 1)
+	i1, r1, err := svc.Init("u1", "testpub", "a.bin", 1024, 1, false)
 	if err != nil || r1 {
 		t.Fatalf("first init: %v %v", err, r1)
 	}
 	// 同参数重复 init → 同一 uploadId, resumed=true
-	i2, r2, err := svc.Init("u1", "testpub", "a.bin", 1024, 1)
+	i2, r2, err := svc.Init("u1", "testpub", "a.bin", 1024, 1, false)
 	if err != nil {
 		t.Fatalf("dup init: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestUploadService_IdempotentInit(t *testing.T) {
 		t.Errorf("dup init should resume same upload: resumed=%v id2=%s id1=%s", r2, i2.UploadID, i1.UploadID)
 	}
 	// 不同参数 → 409 conflict
-	_, _, err = svc.Init("u1", "testpub", "a.bin", 2048, 1)
+	_, _, err = svc.Init("u1", "testpub", "a.bin", 2048, 1, false)
 	if err == nil {
 		t.Error("different params should conflict")
 	}
@@ -185,7 +185,7 @@ func TestUploadService_ChunkIdempotent(t *testing.T) {
 	_, svc, bizDB := newUploadTestEnv(t)
 	data := bytes.Repeat([]byte("x"), 1024)
 
-	info, _, _ := svc.Init("u1", "testpub", "c.bin", 1024, 1)
+	info, _, _ := svc.Init("u1", "testpub", "c.bin", 1024, 1, false)
 	// 同一片传两次
 	if _, err := svc.PutChunk("u1", info.UploadID, 0, bytes.NewReader(data), sha256hex(data)); err != nil {
 		t.Fatalf("put 1: %v", err)
@@ -209,7 +209,7 @@ func TestUploadService_ChunkMismatch(t *testing.T) {
 	_, svc, _ := newUploadTestEnv(t)
 	data := bytes.Repeat([]byte("y"), 1024)
 
-	info, _, _ := svc.Init("u1", "testpub", "m.bin", 1024, 1)
+	info, _, _ := svc.Init("u1", "testpub", "m.bin", 1024, 1, false)
 	_, err := svc.PutChunk("u1", info.UploadID, 0, bytes.NewReader(data), sha256hex([]byte("wrong")))
 	if err == nil {
 		t.Fatal("mismatch should fail")
@@ -225,7 +225,7 @@ func TestUploadService_CompleteIdempotent(t *testing.T) {
 	root, svc, _ := newUploadTestEnv(t)
 	data := bytes.Repeat([]byte("z"), 2048)
 
-	info, _, _ := svc.Init("u1", "testpub", "d.bin", 2048, 1)
+	info, _, _ := svc.Init("u1", "testpub", "d.bin", 2048, 1, false)
 	svc.PutChunk("u1", info.UploadID, 0, bytes.NewReader(data), sha256hex(data))
 	// 2026-12-09 review 修复: Complete 异步化 — 第一次返回 merging, 等收尾后 completed
 	d1, err := svc.Complete("u1", info.UploadID)
@@ -254,7 +254,7 @@ func TestUploadService_ResumeFlow(t *testing.T) {
 	root, svc, _ := newUploadTestEnv(t)
 	// 3 片文件, 只传 0 和 2, 缺 1
 	data := bytes.Repeat([]byte("r"), 3*ChunkSize)
-	info, _, _ := svc.Init("u1", "testpub", "e.bin", int64(len(data)), 3)
+	info, _, _ := svc.Init("u1", "testpub", "e.bin", int64(len(data)), 3, false)
 	svc.PutChunk("u1", info.UploadID, 0, bytes.NewReader(data[:ChunkSize]), sha256hex(data[:ChunkSize]))
 	svc.PutChunk("u1", info.UploadID, 2, bytes.NewReader(data[2*ChunkSize:]), sha256hex(data[2*ChunkSize:]))
 
@@ -281,7 +281,7 @@ func TestUploadService_ResumeFlow(t *testing.T) {
 
 func TestUploadService_TTL(t *testing.T) {
 	_, svc, bizDB := newUploadTestEnv(t)
-	info, _, _ := svc.Init("u1", "testpub", "ttl.bin", 1024, 1)
+	info, _, _ := svc.Init("u1", "testpub", "ttl.bin", 1024, 1, false)
 	svc.PutChunk("u1", info.UploadID, 0, bytes.NewReader(bytes.Repeat([]byte("t"), 1024)), "")
 
 	// 把 updated_at 改到 25 小时前(模拟过期)
@@ -315,7 +315,7 @@ func TestUploadService_ConcurrentInitSamePath(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			results[i], resumed[i], errs[i] = svc.Init("u1", "testpub", "race.bin", 4096, 1)
+			results[i], resumed[i], errs[i] = svc.Init("u1", "testpub", "race.bin", 4096, 1, false)
 		}(i)
 	}
 	wg.Wait()
@@ -342,7 +342,7 @@ func TestUploadService_ConcurrentInitSamePath(t *testing.T) {
 
 func TestUploadService_SizeLimit(t *testing.T) {
 	_, svc, _ := newUploadTestEnv(t)
-	_, _, err := svc.Init("u1", "testpub", "huge.bin", MaxUploadSize+1, 1000)
+	_, _, err := svc.Init("u1", "testpub", "huge.bin", MaxUploadSize+1, 1000, false)
 	if err == nil {
 		t.Error("oversize should be rejected")
 	}
@@ -352,7 +352,7 @@ func TestUploadService_TargetExistsConflict(t *testing.T) {
 	root, svc, _ := newUploadTestEnv(t)
 	os.WriteFile(filepath.Join(root, "taken.bin"), []byte("old"), 0644)
 	data := bytes.Repeat([]byte("n"), 1024)
-	info, _, _ := svc.Init("u1", "testpub", "taken.bin", 1024, 1)
+	info, _, _ := svc.Init("u1", "testpub", "taken.bin", 1024, 1, false)
 	svc.PutChunk("u1", info.UploadID, 0, bytes.NewReader(data), sha256hex(data))
 	// 2026-12-09 review 修复: Complete 异步化 — 目标已存在的冲突在后台合并里
 	// 判定, Complete 本身返回 merging(202); 等收尾后状态应为 merge_failed,
@@ -392,7 +392,7 @@ func TestUploadService_CrossUserOwnership(t *testing.T) {
 	}
 
 	data := bytes.Repeat([]byte("o"), 1024)
-	info, _, err := svc.Init("u1", "testpub", "own.bin", 1024, 1)
+	info, _, err := svc.Init("u1", "testpub", "own.bin", 1024, 1, false)
 	if err != nil {
 		t.Fatalf("init as u1: %v", err)
 	}
@@ -445,7 +445,7 @@ func TestUploadService_CrossUserOwnership(t *testing.T) {
 func TestUploadService_CompleteRechecksWriteAccess(t *testing.T) {
 	root, svc, _ := newUploadTestEnv(t)
 	data := bytes.Repeat([]byte("w"), 1024)
-	info, _, err := svc.Init("u1", "testpub", "revoked.bin", 1024, 1)
+	info, _, err := svc.Init("u1", "testpub", "revoked.bin", 1024, 1, false)
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
