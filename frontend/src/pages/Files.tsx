@@ -69,6 +69,18 @@ export function errorText(status: number | null, msg: string): string {
   return msg || '操作失败'
 }
 
+// parseModTime: 把 mod_time 解析成有效时间戳(毫秒); null/空/非法/年份<=1970 返回 null。
+// 后端 ListDir 对目录/符号链接返回 mod_time=null(零时间已被后端指针语义挡掉),
+// 本函数是前端最后一道防线: 即便旧后端/其他源发来 0001-01-01..., 年份<=1970
+// 也判为缺失。formatDate 显示与 mod_time 排序共用, 保证不产生 NaN、排序稳定。
+function parseModTime(iso: string | null): number | null {
+  if (!iso) return null
+  const t = new Date(iso).getTime()
+  if (Number.isNaN(t)) return null
+  if (new Date(t).getUTCFullYear() <= 1970) return null
+  return t
+}
+
 interface ConfirmState {
   kind: 'delete-file' | 'delete-dir'
   path: string
@@ -281,9 +293,21 @@ export default function FilesPage() {
       case 'size':
         cmp = a.size - b.size
         break
-      case 'mod_time':
-        cmp = new Date(a.mod_time).getTime() - new Date(b.mod_time).getTime()
+      case 'mod_time': {
+        const ta = parseModTime(a.mod_time)
+        const tb = parseModTime(b.mod_time)
+        if (ta === null && tb === null) {
+          // 两侧都缺失(目录 vs 目录): 按名称回退, 保证稳定排序、不产生 NaN
+          cmp = a.name.localeCompare(b.name)
+        } else if (ta === null) {
+          cmp = 1 // 单侧缺失: 缺失方排后(升序), 降序由末尾统一翻转
+        } else if (tb === null) {
+          cmp = -1
+        } else {
+          cmp = ta - tb
+        }
         break
+      }
     }
     return sortDir === 'asc' ? cmp : -cmp
   })
@@ -374,8 +398,11 @@ export default function FilesPage() {
       setConfirmRecursive(false)
     }, '已移入回收站(保留 30 天)')
 
-  const formatDate = (iso: string) => {
-    const d = new Date(iso)
+  const formatDate = (iso: string | null): string => {
+    const t = parseModTime(iso)
+    // null/空/非法/年份<=1970 → 全角破折号占位, 绝不显示 1/01/01 08:05
+    if (t === null) return '—'
+    const d = new Date(t)
     return d.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
   }
 

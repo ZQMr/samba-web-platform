@@ -19,11 +19,15 @@ import (
 )
 
 // FileEntry 目录列表中的一项。
+// ModTime 为指针(2026-12-22 目录修改时间修复): ListDir 对目录/符号链接跳过
+// e.Info()(省 CIFS N+1 网络往返), 这些条目 ModTime 保持 nil → JSON 序列化为
+// null, 前端显示 "—"; 普通文件填真实 mtime。绝不再把零值 time.Time{} 序列化
+// 成 0001-01-01T00:00:00Z(会被前端格式化成 "1/01/01 08:05")。
 type FileEntry struct {
-	Name    string    `json:"name"`
-	Size    int64     `json:"size"`
-	ModTime time.Time `json:"mod_time"`
-	IsDir   bool      `json:"is_dir"`
+	Name    string     `json:"name"`
+	Size    int64      `json:"size"`
+	ModTime *time.Time `json:"mod_time"`
+	IsDir   bool       `json:"is_dir"`
 }
 
 // DirListing 目录列表响应。
@@ -191,12 +195,14 @@ func (s *FileService) ListDir(userID, shareID, userPath string) (*DirListing, er
 			IsDir: e.IsDir(),
 		}
 		if !e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
-			// 仅普通文件补 Size/ModTime(目录/链接跳过, 省网络往返)
+			// 仅普通文件补 Size/ModTime(目录/符号链接跳过, 省 CIFS N+1 网络往返)。
+			// 目录/链接的 ModTime 保持 nil → JSON null(前端显示 —); 普通文件 Info
+			// 失败(权限等)也不致命: ModTime 留 nil、Size 留 0, 继续列出该条目。
 			if info, err := e.Info(); err == nil {
+				mt := info.ModTime()
 				entry.Size = info.Size()
-				entry.ModTime = info.ModTime()
+				entry.ModTime = &mt
 			}
-			// Info 失败(权限等)不致命: 保留零值继续列出该条目(旧版是整条跳过)
 		}
 		listing.Entries = append(listing.Entries, entry)
 	}

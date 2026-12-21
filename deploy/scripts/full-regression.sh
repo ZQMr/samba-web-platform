@@ -1750,6 +1750,8 @@ cleanup() {
   # 组16(文件搜索)残留: reg-search-* 夹具/符号链接/..swp-tmp-regsearch* 临时名/
   # .trash 内本组条目(testpub+testpriv 宿主 bind 目录直删; .trash 目录本身保留)
   rm -rf "$DEPLOY_DIR/samba/data/testpub/"reg-search-* "$DEPLOY_DIR/samba/data/testpub/..swp-tmp-regsearch"* "$DEPLOY_DIR/samba/data/testpub/.trash/reg-search-"* "$DEPLOY_DIR/samba/data/testpriv/reg-search-"* 2>/dev/null || true
+  # 组17(目录修改时间)残留: testpub 下 reg-dm-* 目录/文件夹具(宿主 bind 目录直删)
+  rm -rf "$DEPLOY_DIR/samba/data/testpub/"reg-dm-* 2>/dev/null || true
   # 组9(回收站)残留: testpub 下 reg-trash-* 与 .trash 内条目 + DB 记录
   docker exec swp-web sh -c "rm -rf /mnt/shares/testpub/reg-trash-* '/mnt/shares/testpub/.trash'/reg-trash-* 2>/dev/null; true" >/dev/null 2>&1 || true
   sqlite3 "$PROD_DB_RW" "DELETE FROM trash_items WHERE original_path LIKE 'reg-trash-%';" >/dev/null 2>&1 || true
@@ -3350,6 +3352,80 @@ except Exception:
   log "组16 完成"
 }
 
+# ---------------------------------------------------------------------------
+# 用例组 17: 目录修改时间显示修复(2026-12-22, fix/dir-modtime)
+# 契约: ListDir 对目录/符号链接返回 mod_time=null(跳过 e.Info 省 CIFS N+1),
+#       普通文件保留真实 mod_time+size; JSON 绝不输出零时间 0001-01-01。
+#       前端 formatDate 对 null/非法/年份<=1970 显示 "—"(显示与排序由浏览器验收覆盖)。
+# 夹具全部 reg-dm-$PID-* 前缀, 组内自清 + cleanup() 兜底。
+# ---------------------------------------------------------------------------
+group_dir_modtime() {
+  log "== 组17: 目录修改时间(mod_time=null 语义) =="
+  # 会话重建铁律(组12~16 同款): 前组可能扰动过会话
+  login "$WORK/jar-s17.txt" "$WORK/body-ok.json" >/dev/null 2>&1 || true
+  local jar="$WORK/jar-s17.txt"
+
+  local PID=$$
+  local TP="$DEPLOY_DIR/samba/data/$SHARE"      # testpub 宿主 bind 目录(写入双侧立即可见)
+  local D_DIR="reg-dm-$PID-dir"                 # 目录夹具(mod_time 应为 null)
+  local D_FILE="reg-dm-$PID-file.txt"           # 文件夹具(mod_time 应为真实时间)
+  local D_BODY="MODTIME-FIXTURE-0123"           # 文件内容(size 断言用)
+  local D_SIZE=${#D_BODY}
+
+  # ---- 夹具 ----
+  mkdir -p "$TP/$D_DIR" 2>/dev/null || true
+  printf '%s' "$D_BODY" > "$TP/$D_FILE" 2>/dev/null || true
+  chown -R 1001:1001 "$TP/$D_DIR" "$TP/$D_FILE" 2>/dev/null || true
+  # CIFS 客户端目录缓存 actimeo=1s: 等 ≥1.5s 再列目录, 防读到陈旧目录快照
+  sleep 1.5
+
+  # s17q <cookiejar> <outfile> → stdout 状态码, body 落 outfile(列 testpub 根目录)
+  s17q() {
+    local j="$1" out="$2"
+    curl -sk -G -o "$out" -w '%{http_code}' -b "$j" -m 30 \
+      --data-urlencode "path=" "$BASE/api/shares/$SHARE/files"
+  }
+  # s17chk <json文件> <python 表达式(d 已解析, 输出 1/0)> — 解析失败输出 0
+  s17chk() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print($2)" "$1" 2>/dev/null || echo 0; }
+
+  local c=""
+  c=$(s17q "$jar" "$WORK/s17-list.json")
+
+  # ---- 17.1 列表接口 200 + entries 是数组 ----
+  if [ "$c" = "200" ] && [ "$(s17chk "$WORK/s17-list.json" "1 if isinstance(d.get('entries'), list) else 0")" = "1" ]; then
+    ok "组17.1: files 列表 200 + entries 是数组"
+  else
+    bad "组17.1: code=$c body=$(head -c 160 "$WORK/s17-list.json" 2>/dev/null)"
+  fi
+
+  # ---- 17.2 目录 mod_time=null(is_dir=true, 无 0001 零时间) ----
+  if [ "$(s17chk "$WORK/s17-list.json" "1 if any(e['name']=='$D_DIR' and e['is_dir']==True and e['mod_time'] is None for e in d['entries']) else 0")" = "1" ]; then
+    ok "组17.2: 目录 mod_time=null(is_dir=true, 无 0001 零时间)"
+  else
+    bad "组17.2: 目录 mod_time 非 null 或夹具缺失(body=$(head -c 200 "$WORK/s17-list.json" 2>/dev/null))"
+  fi
+
+  # ---- 17.3 文件 mod_time=真实时间(非 null/非 0001/非 1970) + size 不回归 ----
+  if [ "$(s17chk "$WORK/s17-list.json" "1 if any(e['name']=='$D_FILE' and e['is_dir']==False and e['mod_time'] is not None and not str(e['mod_time']).startswith('0001') and not str(e['mod_time']).startswith('1970') and e['size']==$D_SIZE for e in d['entries']) else 0")" = "1" ]; then
+    ok "组17.3: 文件 mod_time=真实时间(非 null/非零时间) + size=$D_SIZE 不回归"
+  else
+    bad "组17.3: 文件 mod_time/size 异常(body=$(head -c 200 "$WORK/s17-list.json" 2>/dev/null))"
+  fi
+
+  # ---- 17.4 全局零时间护栏: 整份列表无任何条目 mod_time 以 0001 开头 ----
+  # 这是本轮 bug 根因(目录零时间被序列化)的直接回归护栏。
+  if [ "$(s17chk "$WORK/s17-list.json" "1 if not any(e['mod_time'] is not None and str(e['mod_time']).startswith('0001') for e in d['entries']) else 0")" = "1" ]; then
+    ok "组17.4: 全局无 0001-01-01 零时间(本轮 bug 根因根除)"
+  else
+    bad "组17.4: 列表仍存在 0001-01-01 零时间(body=$(head -c 200 "$WORK/s17-list.json" 2>/dev/null))"
+  fi
+
+  # ---- 夹具直删(宿主 bind 目录) ----
+  rm -rf "$TP/$D_DIR" "$TP/$D_FILE" 2>/dev/null || true
+
+  log "组17 完成"
+}
+
 summary() {
   echo
   echo "================= FULL REGRESSION SUMMARY ================="
@@ -3392,6 +3468,7 @@ main() {
   group_audit_stream
   group_upload_overwrite
   group_file_search
+  group_dir_modtime
   cleanup
   prod_verify
   rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true
