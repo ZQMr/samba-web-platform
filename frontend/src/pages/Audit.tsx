@@ -8,7 +8,7 @@ import Icon from '../components/icons'
 // 审计动作中文标签(2026-12-16 换肤轮 FE-AD1 补齐)。
 // 覆盖后端全部落库动作(与 backend grep 核对):
 //   api.go: login_success/login_failed/logout/change_password(_failed)/share_list
-//   files.go: browse/download/stream_download + *_failed(handleFileError)
+//   files.go: browse/download/stream_play/stream_download + *_failed(handleFileError)
 //   writes.go: mkdir/rename/delete + *_failed(auditWrite)
 //   uploads.go: upload_init/upload_chunk/upload_complete/upload_abort
 //               + *_failed + upload_init_failed/upload_chunk_failed/
@@ -31,6 +31,7 @@ const ACTION_LABELS: Record<string, string> = {
   browse_failed: '浏览失败',
   download: '下载',
   download_failed: '下载失败',
+  stream_play: '在线播放',
   stream_token: '签发直链',
   stream_download: '直链下载',
   // 写操作
