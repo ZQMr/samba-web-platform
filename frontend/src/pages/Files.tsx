@@ -11,9 +11,10 @@ import type { IconName } from '../components/icons'
 import PreviewModal, { PreviewTarget } from '../components/PreviewModal'
 import MoveCopyModal from '../components/MoveCopyModal'
 import { mediaKind, canPreview, buildM3U, downloadM3U, toAbsoluteUrl } from '../lib/media'
-
-type SortKey = 'name' | 'size' | 'mod_time'
-type SortDir = 'asc' | 'desc'
+// 排序纯逻辑(2026-12-26 fix/file-sort): 从本文件内联实现抽到 lib/sort.ts,
+// 回归组18 单测覆盖(frontend/tests/sort-test.cjs)。SortKey/SortDir 随之迁入。
+import { parseModTime, sortEntries, nextSortState } from '../lib/sort'
+import type { SortKey, SortDir } from '../lib/sort'
 
 // 文件类型图标(2026-12-16 换肤): 目录/视频/音频/图片/文本/其他。
 // 复用 media.ts 的后缀分类, 文本/图片/音视频各自图标, 其余归"其他"。
@@ -69,17 +70,9 @@ export function errorText(status: number | null, msg: string): string {
   return msg || '操作失败'
 }
 
-// parseModTime: 把 mod_time 解析成有效时间戳(毫秒); null/空/非法/年份<=1970 返回 null。
-// 后端 ListDir 对目录/符号链接返回 mod_time=null(零时间已被后端指针语义挡掉),
-// 本函数是前端最后一道防线: 即便旧后端/其他源发来 0001-01-01..., 年份<=1970
-// 也判为缺失。formatDate 显示与 mod_time 排序共用, 保证不产生 NaN、排序稳定。
-function parseModTime(iso: string | null): number | null {
-  if (!iso) return null
-  const t = new Date(iso).getTime()
-  if (Number.isNaN(t)) return null
-  if (new Date(t).getUTCFullYear() <= 1970) return null
-  return t
-}
+// parseModTime 已随排序逻辑迁入 lib/sort.ts(2026-12-26 fix/file-sort):
+// formatDate 显示与 sortEntries 排序共用同一解析口径 — 显示与排序基准一致,
+// 零时间(年份<=1970)/非法值一律判缺失, 显示 "—"、排序恒最后。
 
 interface ConfirmState {
   kind: 'delete-file' | 'delete-dir'
@@ -282,43 +275,18 @@ export default function FilesPage() {
     return () => clearInterval(timer)
   }, [shareId])
 
-  const sortedEntries = [...entries].sort((a, b) => {
-    // 目录优先
-    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1
-    let cmp = 0
-    switch (sortKey) {
-      case 'name':
-        cmp = a.name.localeCompare(b.name)
-        break
-      case 'size':
-        cmp = a.size - b.size
-        break
-      case 'mod_time': {
-        const ta = parseModTime(a.mod_time)
-        const tb = parseModTime(b.mod_time)
-        if (ta === null && tb === null) {
-          // 两侧都缺失(目录 vs 目录): 按名称回退, 保证稳定排序、不产生 NaN
-          cmp = a.name.localeCompare(b.name)
-        } else if (ta === null) {
-          cmp = 1 // 单侧缺失: 缺失方排后(升序), 降序由末尾统一翻转
-        } else if (tb === null) {
-          cmp = -1
-        } else {
-          cmp = ta - tb
-        }
-        break
-      }
-    }
-    return sortDir === 'asc' ? cmp : -cmp
-  })
+  // 排序: 比较器抽至 lib/sort.ts(2026-12-26 fix/file-sort), 三个语义点详见该文件头注释:
+  //   ① 并列项(同时间/同大小)以名称回退且次级方向与主方向一致 — 治愈同 mtime 下
+  //      "2026-08-30…" 排在 "2026-12-21…" 前的"乱序"观感(旧实现 cmp=0 落 readdir 任意序);
+  //   ② 缺失/零时间恒排最后, 与方向无关(旧实现降序整体翻转会令缺失项跳到最前);
+  //   ③ 目录恒置顶, 与方向无关(主流文件管理器惯例, 合理保留)。
+  const sortedEntries = sortEntries(entries, sortKey, sortDir)
 
+  // 表头点击: 同列翻方向, 换列重置升序 — 状态迁移在 lib/sort.ts nextSortState(纯函数, 组18 已测)
   const toggleSort = (key: SortKey) => {
-    if (sortKey === key) {
-      setSortDir(sortDir === 'asc' ? 'desc' : 'asc')
-    } else {
-      setSortKey(key)
-      setSortDir('asc')
-    }
+    const next = nextSortState(sortKey, sortDir, key)
+    setSortKey(next.key)
+    setSortDir(next.dir)
   }
 
   const breadcrumbs = path ? path.split('/').filter(Boolean) : []
@@ -596,18 +564,21 @@ export default function FilesPage() {
                   <th
                     className="cursor-pointer whitespace-nowrap text-sm hover:bg-base-200"
                     onClick={() => toggleSort('name')}
+                    aria-sort={sortKey === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
                   >
                     名称 {sortKey === 'name' && (sortDir === 'asc' ? '↑' : '↓')}
                   </th>
                   <th
                     className="cursor-pointer whitespace-nowrap text-right text-sm hover:bg-base-200"
                     onClick={() => toggleSort('size')}
+                    aria-sort={sortKey === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
                   >
                     大小 {sortKey === 'size' && (sortDir === 'asc' ? '↑' : '↓')}
                   </th>
                   <th
                     className="cursor-pointer whitespace-nowrap text-right text-sm hover:bg-base-200"
                     onClick={() => toggleSort('mod_time')}
+                    aria-sort={sortKey === 'mod_time' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
                   >
                     修改时间 {sortKey === 'mod_time' && (sortDir === 'asc' ? '↑' : '↓')}
                   </th>

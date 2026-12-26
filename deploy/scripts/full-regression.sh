@@ -3426,6 +3426,36 @@ group_dir_modtime() {
   log "组17 完成"
 }
 
+# ---------------------------------------------------------------------------
+# 用例组 18: Files 页排序纯函数单测(2026-12-26 fix/file-sort) —
+#       并列项次级顺序 / 缺失时间恒最后 / 目录优先 / 表头切换状态。
+# 铁律: 本组全只读(零 HTTP、零写库、零造文件), 只跑 esbuild bundle + node 断言;
+#       不碰会话与生产库, 对他组零影响。单测契约同组13: 每用例一行 OK/FAIL
+#       前缀 + 末尾 SUBTOTAL; 输出数量下限防"测试没跑却全绿"。
+# ---------------------------------------------------------------------------
+group_file_sort() {
+  log "== 组18: Files 页排序(并列项/缺失时间/表头切换) =="
+  local FE_DIR
+  FE_DIR="$(cd "$DEPLOY_DIR/../frontend" && pwd)"
+  local tlog="$WORK/sort-test.log"
+  docker run --rm -v "$FE_DIR:/fe" -w /fe docker.1ms.run/library/node:20-alpine \
+    sh -c '[ -d node_modules ] || npm install --no-audit --no-fund; ./node_modules/.bin/esbuild src/lib/sort.ts --bundle --format=cjs --platform=node --outfile=/tmp/sort.cjs && node tests/sort-test.cjs' \
+    > "$tlog" 2>&1 || log "  18.1 容器命令非零退出(详见 tlog)"
+  local n_unit=0
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      "OK "*)   ok "组18 单测: ${line#OK }"; n_unit=$((n_unit+1)) ;;
+      "FAIL "*) bad "组18 单测: ${line#FAIL }"; n_unit=$((n_unit+1)) ;;
+    esac
+  done < "$tlog"
+  if [ "$n_unit" -lt 14 ]; then
+    bad "组18: 单测输出数量异常(n=$n_unit 应为14, 检查 $tlog)"
+    tail -5 "$tlog"
+  fi
+  log "组18 完成"
+}
+
 summary() {
   echo
   echo "================= FULL REGRESSION SUMMARY ================="
@@ -3469,6 +3499,7 @@ main() {
   group_upload_overwrite
   group_file_search
   group_dir_modtime
+  group_file_sort
   cleanup
   prod_verify
   rm -f "$PROD_SNAP" "$TEST_DB" "$TEST_DB-wal" "$TEST_DB-shm" 2>/dev/null || true
